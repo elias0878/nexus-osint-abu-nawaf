@@ -1,0 +1,493 @@
+import { decodeEntities } from "@/lib/format";
+import { classifyUrl, entityUrl } from "@/lib/detect";
+import type { AnchorProfile, Candidate, Origin } from "./types";
+import {
+  dHashDistance,
+  extractCryptoAddresses,
+  extractEmails,
+  extractHandles,
+  extractPhones,
+  extractUrls,
+  hostOf,
+} from "./util";
+
+const SHORTENERS = /^(t\.co|bit\.ly|goo\.gl|tinyurl\.com|ow\.ly|buff\.ly|lnkd\.in|is\.gd|cutt\.ly|rb\.gy|shorturl\.at|rebrand\.ly|tiny\.cc|bl\.ink)$/i;
+
+const NOISE_DOMAINS =
+  /^(google\.[a-z.]+|bing\.com|duckduckgo\.com|yahoo\.com|baidu\.com|yandex\.[a-z.]+|facebook\.com|fb\.com|fbcdn\.net|twitter\.com|x\.com|twimg\.com|youtube\.com|youtu\.be|ytimg\.com|ggpht\.com|instagram\.com|cdninstagram\.com|threads\.net|tiktok\.com|tiktokcdn\.com|github\.com|githubusercontent\.com|githubassets\.com|t\.me|telegram\.org|whatsapp\.com|wa\.me|signal\.me|w3\.org|schema\.org|ogp\.me|apple\.com|icloud\.com|microsoft\.com|live\.com|office\.com|play\.google\.com|docs\.google\.com|drive\.google\.com|forms\.gle|wikipedia\.org|wikimedia\.org|wikidata\.org|archive\.org|web\.archive\.org|cloudflare\.com|cdnjs\.cloudflare\.com|gstatic\.com|googleapis\.com|pinimg\.com|amazonaws\.com|cloudfront\.net|fastly\.net|jsdelivr\.net|unpkg\.com|gravatar\.com|wp\.com|wordpress\.org|creativecommons\.org|mozilla\.org|apache\.org|opensource\.org|mit\.edu|spdx\.org)$/i;
+
+/** منصات مشتركة لا تمثّل نطاقاً خاصاً بالهدف، بل يُحتفظ برابط المستخدم الكامل داخلها */
+const SHARED_PLATFORM_ROOTS = [
+  "github.io",
+  "gitlab.io",
+  "pages.dev",
+  "vercel.app",
+  "netlify.app",
+  "web.app",
+  "firebaseapp.com",
+  "herokuapp.com",
+  "onrender.com",
+  "railway.app",
+  "fly.dev",
+  "workers.dev",
+  "replit.app",
+  "glitch.me",
+  "substack.com",
+  "medium.com",
+  "wordpress.com",
+  "blogspot.com",
+  "tumblr.com",
+  "ghost.io",
+  "hashnode.dev",
+  "notion.site",
+  "Notion.so".toLowerCase(),
+  "carrd.co",
+  "linktr.ee",
+  "beacons.ai",
+  "bento.me",
+  "bio.link",
+  "solo.to",
+  "lnk.bio",
+  "campsite.bio",
+  "taplink.cc",
+  "allmylinks.com",
+  "about.me",
+  "patreon.com",
+  "ko-fi.com",
+  "buymeacoffee.com",
+  "gumroad.com",
+  "itch.io",
+  "bandcamp.com",
+  "soundcloud.com",
+  "spotify.com",
+  "vimeo.com",
+  "twitch.tv",
+  "discord.gg",
+  "discord.com",
+  "reddit.com",
+  "linkedin.com",
+  "pinterest.com",
+  "flickr.com",
+  "behance.net",
+  "dribbble.com",
+  "deviantart.com",
+  "artstation.com",
+  "unsplash.com",
+  "500px.com",
+  "steamcommunity.com",
+  "chess.com",
+  "lichess.org",
+  "roblox.com",
+  "npmjs.com",
+  "pypi.org",
+  "crates.io",
+  "rubygems.org",
+  "hub.docker.com",
+  "huggingface.co",
+  "kaggle.com",
+  "gitlab.com",
+  "bitbucket.org",
+  "codeberg.org",
+  "sourceforge.net",
+  "launchpad.net",
+  "dev.to",
+  "stackoverflow.com",
+  "stackexchange.com",
+  "news.ycombinator.com",
+  "keybase.io",
+  "orcid.org",
+  "researchgate.net",
+  "academia.edu",
+  "goodreads.com",
+  "letterboxd.com",
+  "last.fm",
+  "paypal.me",
+  "cash.app",
+  "venmo.com",
+  "opensea.io",
+];
+
+export function isSharedPlatformHost(host: string): boolean {
+  const h = host.toLowerCase().replace(/^www\./, "");
+  return SHARED_PLATFORM_ROOTS.some((r) => h === r || h.endsWith(`.${r}`));
+}
+
+/** يحوّل رابطاً إلى مرشّح: حساب منصّة، أو رابط شخصي على منصة مشتركة، أو نطاق خاص بالهدف */
+export function urlToCandidate(
+  url: string,
+  confidence: number,
+  origin: Origin,
+  relation = "link",
+  data: Record<string, unknown> = {},
+): Candidate | null {
+  if (!url || !/^https?:\/\//i.test(url)) return null;
+  const c = classifyUrl(url);
+  if (c) {
+    return {
+      type: c.type,
+      value: c.value,
+      label: c.platform,
+      relation,
+      confidence,
+      origin,
+      corroborated: origin === "self",
+      data: { ...data, platform: c.platform, url: c.url, linkHub: c.linkHub || undefined },
+    };
+  }
+  const h = hostOf(url);
+  if (!h) return null;
+  // نطاقات داخلية أو محلية أو أصول/CDN ليست لها علاقة بالهدف (مثل localhost أو static.cdn...)
+  if (!h.includes(".") || /(^|\.)(localhost|local|internal|localdomain|example|test|invalid)$/.test(h)) return null;
+  if (/^(static|cdn|assets|fonts|ajax|img|images)\d*\./.test(h)) return null;
+  if (SHORTENERS.test(h)) return null;
+  if (NOISE_DOMAINS.test(h)) return null;
+
+  // إن كان الرابط على استضافة/منصة مشتركة (مثل user.github.io أو buymeacoffee.com/user) نحتفظ بالرابط الكامل ولا نحوله إلى نطاق عام
+  if (isSharedPlatformHost(h)) {
+    try {
+      const u = new URL(url);
+      const isUserSubdomain = SHARED_PLATFORM_ROOTS.some((r) => h !== r && h.endsWith(`.${r}`));
+      const cleanPath = u.pathname.replace(/\/+$/, "");
+      if (isUserSubdomain || (cleanPath && cleanPath.length > 1 && cleanPath.split("/").length <= 3)) {
+        return {
+          type: "url",
+          value: url,
+          label: h,
+          relation,
+          confidence: Math.max(45, confidence - 4),
+          origin,
+          corroborated: origin === "self",
+          data: { ...data, sharedPlatform: true },
+        };
+      }
+    } catch {
+      /* ignore */
+    }
+    return null;
+  }
+
+  return {
+    type: "domain",
+    value: h,
+    relation,
+    confidence,
+    origin,
+    corroborated: origin === "self",
+    data: { ...data, url },
+  };
+}
+
+/** مرشّحون من نص سيرة/وصف يخص الهدف نفسه */
+export function textCandidates(text: string, base: number, origin: Origin, relation = "bio"): Candidate[] {
+  const out: Candidate[] = [];
+  if (!text) return out;
+  const corr = origin === "self";
+  for (const e of extractEmails(text)) {
+    out.push({ type: "email", value: e, relation, confidence: base, origin, corroborated: corr });
+  }
+  for (const p of extractPhones(text)) {
+    out.push({ type: "phone", value: p, relation, confidence: base - 4, origin, corroborated: corr });
+  }
+  for (const w of extractCryptoAddresses(text)) {
+    out.push({
+      type: "crypto",
+      value: w.address,
+      label: w.type.toUpperCase(),
+      relation: `${relation} (محفظة ${w.type.toUpperCase()})`,
+      confidence: base - 2,
+      origin,
+      corroborated: corr,
+    });
+  }
+  for (const u of extractUrls(text)) {
+    const c = urlToCandidate(u, base - 4, origin, relation);
+    if (c) out.push(c);
+  }
+  return out;
+}
+
+export function mentionCandidates(text: string, platformType: string, conf: number, relation = "mention"): Candidate[] {
+  return extractHandles(text).map((h) => ({
+    type: platformType,
+    value: h,
+    relation,
+    confidence: conf,
+    origin: "engage" as Origin,
+  }));
+}
+
+export function dedupeCandidates(list: Candidate[]): Candidate[] {
+  const m = new Map<string, Candidate>();
+  for (const c of list) {
+    const k = `${c.type}:${String(c.value).toLowerCase()}`;
+    const ex = m.get(k);
+    if (!ex || ex.confidence < c.confidence || (c.corroborated && !ex.corroborated)) {
+      m.set(k, { ...ex, ...c, confidence: Math.max(ex?.confidence ?? 0, c.confidence), corroborated: Boolean(ex?.corroborated || c.corroborated) });
+    }
+  }
+  return [...m.values()];
+}
+
+export function fullAvatar(u?: string | null): string | undefined {
+  if (!u) return undefined;
+  if (/default_profile_images/i.test(u)) return undefined;
+  return u.replace(/_(?:normal|bigger|mini|200x200|400x400)(\.\w+)$/, "$1");
+}
+
+export function profileUrlFor(type: string, value: string): string | null {
+  return entityUrl(type, value);
+}
+
+/** P-20: إزالة الوسوم + فكّ كل كيانات HTML (المسمّاة والرقمية: &middot; &#x27; …) */
+export function stripTags(s: string): string {
+  return decodeEntities(s.replace(/<[^>]+>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * P-19: قائمة منع «اقتراحات المنصة» — حسابات المشاهير التي تحقنها المنصات (Instagram/TikTok/X)
+ * في كتل «مقترح لك/قد يعجبك» فتُلتقط خطأً كجهات اتصال. لا تُقبل آلياً إلا إن أكّدتها وحدة صراحةً.
+ */
+export const PLATFORM_SUGGESTION_DENY = new Set([
+  "jennierubyjane", "lalalalisa_m", "selenagomez", "daddyyankee", "rauwalejandro", "livbedumb", "cristiano", "leomessi", "kyliejenner",
+  "therock", "arianagrande", "kimkardashian", "beyonce", "khloekardashian", "justinbieber", "kendalljenner", "natgeo", "taylorswift",
+  "virat.kohli", "jlo", "nickiminaj", "kourtneykardash", "mileycyrus", "neymarjr", "katyperry", "zendaya", "iamcardib", "kevinhart4real",
+  "badgalriri", "ddlovato", "billieeilish", "champagnepapi", "badbunnypr", "sooyaaa__", "roses_are_rosie", "bts.bighitofficial",
+  "blackpinkofficial", "elonmusk", "barackobama", "nasa", "instagram", "tiktok", "youtube", "x", "twitter", "facebook", "meta", "google",
+  "mrbeast", "khaby.lame", "charlidamelio", "addisonre", "bellapoarch", "zachking", "willsmith", "dualipa", "shakira", "karolg",
+]);
+
+export function isPlatformSuggestionDenied(type: string, value: string): boolean {
+  if (!(type === "username" || type === "account" || type.endsWith("_account"))) return false;
+  const h = value
+    .toLowerCase()
+    .replace(/^https?:\/\/[^/]+\//, "")
+    .replace(/^@/, "")
+    .replace(/[/?#].*$/, "");
+  return PLATFORM_SUGGESTION_DENY.has(h);
+}
+
+/** P-19: وسم مرشّح بأنه «اقتراح منصة» إن طابق قائمة المنع — يُسقطه المُشغّل ويُعدّه في الإحصاءات */
+export function markSuggested<T extends { type: string; value: string; data?: Record<string, unknown> }>(c: T): T {
+  if (!isPlatformSuggestionDenied(c.type, c.value)) return c;
+  return { ...c, data: { ...(c.data ?? {}), suggested_by_platform: true } };
+}
+
+export function daysSince(dateStr?: string | null): number | null {
+  if (!dateStr) return null;
+  const t = Date.parse(dateStr);
+  if (Number.isNaN(t)) return null;
+  return Math.max(0, Math.round((Date.now() - t) / 86400000));
+}
+
+export function isoDate(d?: string | number | null): string | null {
+  if (d == null || d === "") return null;
+  const t = typeof d === "number" ? (d < 1e12 ? d * 1000 : d) : Date.parse(d);
+  if (Number.isNaN(t)) return null;
+  return new Date(t).toISOString();
+}
+
+/* ----------------------------- التحقق المتقاطع مع الهوية المرجعية (Anchor Corroboration) ----------------------------- */
+
+const normStr = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+export function bioRareTokens(bio: string): string[] {
+  const stop = new Set(["the", "and", "for", "with", "from", "that", "this", "have", "are", "was", "not", "you", "your", "all", "can", "out", "about", "more", "my", "me", "in", "on", "at", "to", "of", "is", "it", "software", "engineer", "developer", "student", "founder", "creator", "building", "working", "love", "life", "world", "official", "account", "follow", "views", "own"]);
+  return normStr(bio)
+    .split(" ")
+    .filter((w) => w.length >= 4 && !stop.has(w) && !/^\d+$/.test(w));
+}
+
+export interface CorroborationSignal {
+  corroborated: boolean;
+  boost: number;
+  reasons: string[];
+  conflict?: boolean;
+}
+
+/**
+ * يقارن بيانات حساب مكتشف بتشابه المعرّف مع البصمة المرجعية المؤكّدة للهدف:
+ * - إن تطابق مفتاح SSH أو البريد أو نطاق خاص أو رابط متبادل أو بصمة الصورة الشخصية أو الاسم الكامل → يؤكَّد الحساب!
+ * - إن كان للحساب اسم بشري مختلف تماماً عن الاسم المؤكّد للهدف ولا يوجد أي خيط مشترك → يُوسَم كتضارب محتمل (تشابه أسماء).
+ */
+export function corroborateAgainstAnchor(
+  anchor: AnchorProfile,
+  probe: {
+    displayName?: string | null;
+    bio?: string | null;
+    emails?: string[];
+    links?: string[];
+    avatarDhash?: string | null;
+    sshFingerprints?: string[];
+  },
+): CorroborationSignal {
+  const reasons: string[] = [];
+  let boost = 0;
+
+  // 1. تطابق بصمة مفتاح SSH (حتمي رياضياً)
+  for (const fp of probe.sshFingerprints ?? []) {
+    if (anchor.sshFingerprints.has(fp)) {
+      reasons.push("نفس مفتاح التشفير SSH (تطابق قاطع)");
+      boost += 38;
+      break;
+    }
+  }
+
+  // 2. تطابق بريد إلكتروني مؤكّد
+  for (const em of probe.emails ?? []) {
+    if (anchor.emails.has(em.toLowerCase())) {
+      reasons.push(`نفس البريد المؤكّد (${em})`);
+      boost += 34;
+      break;
+    }
+  }
+
+  // 3. رابط خارجي يشير إلى نطاق الهدف أو أحد معرّفاته المؤكدة
+  for (const rawLink of probe.links ?? []) {
+    const h = hostOf(rawLink);
+    if (h && anchor.domains.has(h)) {
+      reasons.push(`يشير إلى نطاق الهدف (${h})`);
+      boost += 30;
+      break;
+    }
+    const cls = classifyUrl(rawLink);
+    if (cls && anchor.handles.has(cls.handle.toLowerCase())) {
+      reasons.push(`يرتبط بحساب الهدف (${cls.platform}:${cls.handle})`);
+      boost += 28;
+      break;
+    }
+  }
+
+  // 4. البصمة البصرية الإدراكية للصورة الشخصية (dHash)
+  if (probe.avatarDhash && anchor.avatarDhashes.size > 0) {
+    let minD = 64;
+    for (const ah of anchor.avatarDhashes) {
+      const d = dHashDistance(probe.avatarDhash, ah);
+      if (d < minD) minD = d;
+    }
+    if (minD <= 6) {
+      reasons.push(`نفس الصورة الشخصية بصرياً (dHash Δ=${minD})`);
+      boost += 30;
+    } else if (minD <= 9) {
+      reasons.push(`صورة شخصية متشابهة جداً (dHash Δ=${minD})`);
+      boost += 18;
+    }
+  }
+
+  // 5. تطابق الاسم الظاهر الكامل
+  let nameMatched = false;
+  let nameConflict = false;
+  if (probe.displayName) {
+    const pn = normStr(probe.displayName);
+    if (pn.length >= 4 && anchor.names.size > 0) {
+      for (const an of anchor.names) {
+        if (an === pn) {
+          reasons.push(`نفس الاسم الظاهر (${probe.displayName})`);
+          boost += 24;
+          nameMatched = true;
+          break;
+        }
+        const aWords = new Set(an.split(" ").filter((w) => w.length >= 3));
+        const pWords = pn.split(" ").filter((w) => w.length >= 3);
+        const common = pWords.filter((w) => aWords.has(w));
+        if (common.length >= 2 || (common.length === 1 && aWords.size === 1 && pWords.length === 1)) {
+          reasons.push(`تقاطع في الاسم (${common.join(" ")})`);
+          boost += 14;
+          nameMatched = true;
+          break;
+        }
+      }
+      // إن كان للهدف اسم حقيقي معروف من كلمتين+ وللحساب المفحوص اسم حقيقي مختلف كلياً بلا أي كلمة مشتركة
+      if (!nameMatched && pn.split(" ").length >= 2 && [...anchor.names].some((an) => an.split(" ").length >= 2)) {
+        nameConflict = true;
+      }
+    }
+  }
+
+  // 6. تقاطع الكلمات المميزة في السيرة الذاتية
+  if (probe.bio && anchor.bioTokens.size >= 3) {
+    const toks = bioRareTokens(probe.bio);
+    const shared = [...new Set(toks.filter((t) => anchor.bioTokens.has(t)))];
+    if (shared.length >= 2) {
+      reasons.push(`تقاطع مميز في السيرة (${shared.slice(0, 3).join("، ")})`);
+      boost += 16;
+    }
+  }
+
+  const corroborated = boost >= 22;
+  return {
+    corroborated,
+    boost: Math.min(38, boost),
+    reasons,
+    conflict: !corroborated && nameConflict,
+  };
+}
+
+/* ============================ فلتر الضجيج المركزي (يُطبَّق في admit لكل الوحدات) ============================ */
+
+/** أصول واجهات المنصات (شعارات/أيقونات/مؤشرات تحميل/أوسمة/بكسلات تتبّع) — ليست أدلة عن الهدف */
+const ASSET_IMAGE_RE =
+  /(githubassets\.com|assets-cdn\.github\.com|github\.com\/images\/|static\.licdn\.com|media\.licdn\.com\/dms\/image\/.*company-logo|linkedin\.com\/(img|scds)\/|static\d*\.linkedin\.com|abs\.twimg\.com|abs-0\.twimg\.com|ton\.twimg\.com\/(tfw|tweetdeck)|ttv-static-metadata|static-cdn\.jtvnw\.net\/(ttv-static|ttv-boxart|jtv_user_pictures\/[^/]*-profile_banner-)|static\.xx\.fbcdn\.net\/rsrc\.php|fbstatic|instagram\.com\/static\/|static\.cdninstagram\.com\/rsrc|ssl\.gstatic\.com|www\.gstatic\.com|youtube\.com\/img\/|yt3\.ggpht\.com\/[^/]*=s\d{1,2}-|s\.ytimg\.com\/yts\/img|redditstatic\.com|pastebin\.com\/(i|themes)\/|cdn\.sstatic\.net|wikimedia\.org\/static|\/(spinners?|sprites?|emoji|emojis|icons?|favicons?|badges?|achievements|logos?|flags|placeholders?)\/|(^|[\/_\-.])(favicon|sprite|spinner|loader|loading|logo|placeholder|default[-_]?avatar|blank|spacer|pixel|tracker|1x1|transparent)([\/_\-.]|$)|\/tracker\.gif|\.svg(\?|$)|\.ico(\?|$))/i;
+
+/** روابط لا تمثّل محتوى (جدران دخول/صفحات تسجيل/روابط فحص ومشاركة/محركات أرشفة كواجهة) */
+const NOISE_URL_RE =
+  /(linkedin\.com\/(authwall|login|signup|checkpoint|uas\/)|\/login(\.php)?([?#/]|$)|\/signin([?#/]|$)|\/signup([?#/]|$)|accounts\.google\.com|facebook\.com\/(login|sharer|dialog|plugins|recover|checkpoint)|twitter\.com\/(intent|share|login|i\/flow)|x\.com\/(intent|share|login|i\/flow)|archive\.org\/wayback\/available|web\.archive\.org\/(save|cdx)\/|\/oauth2?\/|[?&](redirect_uri|return_to|next|continue)=|\/(privacy|terms|tos|cookies?|legal|help|support|about\/legal)([?#/]|$))/i;
+
+export function isNoiseValue(type: string, value: string): string | null {
+  const v = value.trim();
+  if (type === "image" && ASSET_IMAGE_RE.test(v)) return "أصل واجهة منصة (شعار/أيقونة/تتبّع)";
+  if ((type === "url" || type === "account") && NOISE_URL_RE.test(v)) return "رابط دخول/مشاركة/فحص — لا محتوى";
+  if (type === "account" && /archive\.org\/wayback\//i.test(v)) return "رابط فحص أرشيف وليس حساباً";
+  return null;
+}
+
+/**
+ * تحليل نمط النشاط من طوابع زمنية (منشورات/قصص/تعليقات): أول/آخر نشاط، توزيع الساعات (UTC) وأيام الأسبوع،
+ * ساعات الذروة، وتقدير تقريبي للمنطقة الزمنية (بافتراض أن فترة الخمول الأطول ≈ النوم 02:00–07:00 محلياً).
+ */
+export function activityProfile(dates: (string | number | Date | null | undefined)[]) {
+  const ts = dates
+    .map((d) => (d instanceof Date ? d : d == null || d === "" ? null : new Date(typeof d === "string" && /^\d+$/.test(d) ? Number(d) : d)))
+    .filter((d): d is Date => Boolean(d) && !Number.isNaN((d as Date).getTime()) && (d as Date).getFullYear() > 2005)
+    .sort((a, b) => a.getTime() - b.getTime());
+  if (!ts.length) return null;
+  const byHour = Array(24).fill(0) as number[];
+  const byDay = Array(7).fill(0) as number[];
+  for (const d of ts) {
+    byHour[d.getUTCHours()]++;
+    byDay[d.getUTCDay()]++;
+  }
+  const days = ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
+  const peak = byHour.map((n, h) => ({ h, n })).filter((x) => x.n > 0).sort((a, b) => b.n - a.n).slice(0, 3).map((x) => `${String(x.h).padStart(2, "0")}:00 UTC`);
+  let tz: string | null = null;
+  if (ts.length >= 8) {
+    // أطول نافذة خمول متصلة بطول 5 ساعات
+    let best = 0;
+    let bestSum = Infinity;
+    for (let s = 0; s < 24; s++) {
+      let sum = 0;
+      for (let k = 0; k < 5; k++) sum += byHour[(s + k) % 24];
+      if (sum < bestSum) {
+        bestSum = sum;
+        best = s;
+      }
+    }
+    let off = 2 - best;
+    if (off > 12) off -= 24;
+    if (off < -12) off += 24;
+    tz = `UTC${off >= 0 ? "+" : ""}${off} تقريباً (نافذة الخمول ${String(best).padStart(2, "0")}:00–${String((best + 5) % 24).padStart(2, "0")}:00 UTC)`;
+  }
+  const spanDays = Math.max(1, Math.round((ts[ts.length - 1].getTime() - ts[0].getTime()) / 86400000));
+  return {
+    count: ts.length,
+    first: ts[0].toISOString(),
+    last: ts[ts.length - 1].toISOString(),
+    span_days: spanDays,
+    per_week: +((ts.length / spanDays) * 7).toFixed(2),
+    by_hour_utc: byHour,
+    by_weekday: Object.fromEntries(days.map((d, i) => [d, byDay[i]])),
+    peak_hours: peak,
+    timezone_estimate: tz,
+    note: ts.length < 8 ? "عيّنة صغيرة — تقدير المنطقة الزمنية يحتاج 8 طوابع زمنية على الأقل" : undefined,
+  };
+}

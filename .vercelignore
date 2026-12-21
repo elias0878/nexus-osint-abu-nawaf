@@ -1,0 +1,15 @@
+node_modules
+.next
+.venv
+.pgdata
+.env
+.env.*
+!.env.example
+project.zip
+*.log
+.git
+# vendor/osint-mcp-server.mjs يُبنى في prebuild على الاستضافة، لكن أرشيفات الأدوات يجب أن تصل
+vendor/*
+!vendor/tools
+!vendor/tools/python.tar.gz
+!vendor/tools/perl.tar.gz

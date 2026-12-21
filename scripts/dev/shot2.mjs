@@ -1,0 +1,14 @@
+import puppeteer from "puppeteer-core";
+import chromium from "@sparticuz/chromium";
+const browser = await puppeteer.launch({ args: [...chromium.args, "--no-sandbox"], executablePath: await chromium.executablePath(), headless: true, defaultViewport: { width: 1400, height: 1000 } });
+const page = await browser.newPage();
+const cookie = process.argv[2];
+const i = cookie.indexOf("=");
+await page.setCookie({ name: cookie.slice(0, i), value: decodeURIComponent(cookie.slice(i + 1)), domain: "localhost", path: "/" });
+await page.goto("http://localhost:3000/tools", { waitUntil: "domcontentloaded", timeout: 60000 });
+await page.waitForFunction(() => document.body.innerText.includes("Sherlock"), { timeout: 60000 }).catch(() => console.log("Sherlock not found (timeout)"));
+await new Promise((r) => setTimeout(r, 1500));
+const txt = await page.evaluate(() => document.body.innerText.slice(0, 300));
+console.log(txt);
+await page.screenshot({ path: "/home/user/samples/tools-page2.png", fullPage: false });
+await browser.close();

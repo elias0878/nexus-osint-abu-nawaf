@@ -1,0 +1,15 @@
+import puppeteer from "puppeteer-core";
+import chromium from "@sparticuz/chromium";
+const browser = await puppeteer.launch({ args: [...chromium.args, "--no-sandbox"], executablePath: await chromium.executablePath(), headless: true, defaultViewport: { width: 1400, height: 1000 } });
+const page = await browser.newPage();
+page.on("console", (m) => console.log("[console]", m.type(), m.text().slice(0, 300)));
+page.on("pageerror", (e) => console.log("[pageerror]", String(e).slice(0, 500)));
+page.on("response", (r) => { if (r.url().includes("/api/")) console.log("[resp]", r.status(), r.url()); });
+const cookie = process.argv[2];
+const i = cookie.indexOf("=");
+await page.setCookie({ name: cookie.slice(0, i), value: decodeURIComponent(cookie.slice(i + 1)), domain: "localhost", path: "/" });
+await page.goto("http://localhost:3000/tools", { waitUntil: "domcontentloaded", timeout: 90000 });
+await new Promise((r) => setTimeout(r, 20000));
+console.log("BODY:", (await page.evaluate(() => document.body.innerText.slice(0, 500))));
+await page.screenshot({ path: "/home/user/samples/tools-page3.png", fullPage: false });
+await browser.close();

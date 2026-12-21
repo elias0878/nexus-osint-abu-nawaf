@@ -1,0 +1,27 @@
+# deps / build
+node_modules/
+.next/
+out/
+build/
+dist/
+coverage/
+*.tsbuildinfo
+next-env.d.ts
+
+# local runtime
+.venv/
+.pgdata/
+*.log
+project.zip
+
+# secrets — لا تُرفع أبداً
+.env
+.env.*
+!.env.example
+.vercel/
+
+# misc
+.DS_Store
+
+# generated at prebuild
+vendor/

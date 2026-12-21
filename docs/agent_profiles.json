@@ -1,0 +1,172 @@
+{
+  "_source": "مُولَّد من src/lib/roles.ts — بنية SamiGPT agent_profiles.json (التدقيق 4.3)",
+  "profiles": [
+    {
+      "agent": "nexus_investigation_operator",
+      "tier": "T1",
+      "capabilities": [
+        "create_investigation",
+        "pause_resume",
+        "retry_transient_errors",
+        "add_elements",
+        "export"
+      ],
+      "decision_authority": {
+        "pause_resume": true,
+        "retry_transient_errors": true,
+        "delete_branches": false,
+        "final_stop": false,
+        "bulk_cleanup": false,
+        "edit_api_keys": false
+      },
+      "gated_tools": [
+        "final_stop",
+        "bulk_cleanup",
+        "delete_branches",
+        "purge_orphan",
+        "retention_change"
+      ],
+      "max_concurrent_investigations": 3,
+      "runbooks": [
+        "runbooks/person_fast",
+        "runbooks/person_deep",
+        "runbooks/domain",
+        "runbooks/deleted_only"
+      ],
+      "routing_rules": {
+        "new_target": "auto_type_detect",
+        "error_retry": "transient_classifier"
+      }
+    },
+    {
+      "agent": "nexus_investigation_senior",
+      "tier": "T2",
+      "capabilities": [
+        "create_investigation",
+        "pause_resume",
+        "retry_transient_errors",
+        "add_elements",
+        "export",
+        "edit_settings",
+        "delete_branches",
+        "retry_final_errors",
+        "edit_entity",
+        "rerun",
+        "pir_review"
+      ],
+      "decision_authority": {
+        "pause_resume": true,
+        "retry_transient_errors": true,
+        "retry_final_errors": true,
+        "delete_branches": true,
+        "edit_settings": true,
+        "final_stop": false,
+        "bulk_cleanup": false,
+        "edit_api_keys": false
+      },
+      "gated_tools": [
+        "final_stop",
+        "bulk_cleanup",
+        "delete_branches",
+        "purge_orphan",
+        "retention_change"
+      ],
+      "max_concurrent_investigations": 6,
+      "runbooks": [
+        "runbooks/person_fast",
+        "runbooks/person_deep",
+        "runbooks/domain",
+        "runbooks/deleted_only"
+      ],
+      "routing_rules": {
+        "new_target": "auto_type_detect",
+        "error_retry": "transient_classifier"
+      }
+    },
+    {
+      "agent": "nexus_investigation_supervisor",
+      "tier": "T3",
+      "capabilities": [
+        "create_investigation",
+        "pause_resume",
+        "retry_transient_errors",
+        "add_elements",
+        "export",
+        "edit_settings",
+        "delete_branches",
+        "retry_final_errors",
+        "edit_entity",
+        "rerun",
+        "pir_review",
+        "final_stop",
+        "bulk_cleanup",
+        "purge_orphan",
+        "retention_change",
+        "edit_api_keys",
+        "approve",
+        "share_access"
+      ],
+      "decision_authority": {
+        "pause_resume": true,
+        "retry_transient_errors": true,
+        "retry_final_errors": true,
+        "delete_branches": true,
+        "final_stop": true,
+        "bulk_cleanup": true,
+        "purge_orphan": true,
+        "retention_change": true,
+        "edit_api_keys": true,
+        "approve": true
+      },
+      "gated_tools": [
+        "final_stop",
+        "bulk_cleanup",
+        "delete_branches",
+        "purge_orphan",
+        "retention_change"
+      ],
+      "max_concurrent_investigations": 12,
+      "runbooks": [
+        "runbooks/person_fast",
+        "runbooks/person_deep",
+        "runbooks/domain",
+        "runbooks/deleted_only"
+      ],
+      "routing_rules": {
+        "new_target": "auto_type_detect",
+        "error_retry": "transient_classifier"
+      }
+    },
+    {
+      "agent": "nexus_investigation_leadership",
+      "tier": "T4",
+      "capabilities": [
+        "pir_review",
+        "approve",
+        "export"
+      ],
+      "decision_authority": {
+        "approve": true,
+        "pir_review": true
+      },
+      "gated_tools": [
+        "final_stop",
+        "bulk_cleanup",
+        "delete_branches",
+        "purge_orphan",
+        "retention_change"
+      ],
+      "max_concurrent_investigations": 0,
+      "runbooks": [
+        "runbooks/person_fast",
+        "runbooks/person_deep",
+        "runbooks/domain",
+        "runbooks/deleted_only"
+      ],
+      "routing_rules": {
+        "new_target": "auto_type_detect",
+        "error_retry": "transient_classifier"
+      }
+    }
+  ]
+}
