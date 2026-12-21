@@ -351,6 +351,10 @@ const usernameEnum: ModuleDef = {
           created: h.created,
         },
       });
+      // الاسم الظاهر المعلن في المنصة ككيان name — أسماء حقيقية تُبحث وتتفرّع (مثل «Настя З» في Duolingo)
+      if (h.displayName && looksLikeRealName(h.displayName) && h.displayName.toLowerCase() !== h.handle?.toLowerCase()) {
+        cands.push({ type: "name", value: h.displayName.slice(0, 80), relation: `الاسم الظاهر في ${h.platform}`, confidence: isCorr ? 84 : 62, origin: isCorr ? "self" : "handle_match", corroborated: isCorr, data: { platform: h.platform, handle: h.handle, url: h.url } });
+      }
       // صفحة الملف نفسها كيان قابل للقراءة والتعدين (web_content) — تفرّع أعمق من الإصابة المؤكّدة
       if ((isCorr || apiVerified) && h.url && h.type === "account") {
         const pc = urlToCandidate(h.url, isCorr ? 88 : 74, isCorr ? "self" : "handle_match", `صفحة ملف ${h.platform} (وجود مؤكد)`);

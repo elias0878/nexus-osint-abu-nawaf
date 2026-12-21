@@ -955,11 +955,12 @@ export function looksLikeRealName(s: string): boolean {
   if (!/\s/.test(v) && /\.[a-z]{2,}$/i.test(v)) return false;
   const words = v.split(/\s+/);
   // الاسم الشخصي الحقيقي يتكون عادة من كلمتين إلى 4 كلمات بحروف طبيعية
+  // الحرف المفرد الكبير مقبول كاختصار (مثل «Настя З» — اسم + محرف أول، شائع عربياً وروسياً)
   if (words.length < 2 || words.length > 4) return false;
-  if (words.some((w) => w.length < 2 || /^(the|and|for|with|from|official|channel|page|group|team|club|news|bot|inc|llc|ltd|corp|studio|media|games|gaming|tech|labs|app|web|site|blog|shop|store)$/i.test(w))) {
+  if (words.some((w) => (w.length < 2 && !/^\p{Lu}$/u.test(w)) || /^(the|and|for|with|from|official|channel|page|group|team|club|news|bot|inc|llc|ltd|corp|studio|media|games|gaming|tech|labs|app|web|site|blog|shop|store)$/i.test(w))) {
     return false;
   }
-  return /^[\p{L}][\p{L}'.\-]+(?:\s+[\p{L}][\p{L}'.\-]+){1,3}$/u.test(v);
+  return /^[\p{L}][\p{L}'.\-]*(?:\s+[\p{L}][\p{L}'.\-]*){1,3}$/u.test(v);
 }
 
 export function hostOf(u: string): string {

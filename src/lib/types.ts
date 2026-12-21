@@ -149,7 +149,8 @@ export const DEFAULT_OPTIONS: InvOptions = {
 export function resolveOptions(input: Partial<InvOptions> | undefined | null): InvOptions & { scope: Scope } {
   const o = { ...DEFAULT_OPTIONS, ...(input ?? {}) } as InvOptions;
   const sc = (input?.scope ?? {}) as Partial<Scope>;
-  const focus: Focus = (sc.focus as Focus) ?? "strict";
+  // الافتراضي من DEFAULT_SCOPE (متوازن) — كان مُصلَّباً على "strict" فتُسقط المرشّحات المقبولة بصمت
+  const focus: Focus = (sc.focus as Focus) ?? DEFAULT_SCOPE.focus;
   const scope: Scope = {
     focus,
     minRelevance: Number.isFinite(sc.minRelevance) ? Number(sc.minRelevance) : FOCUS_THRESHOLDS[focus],
