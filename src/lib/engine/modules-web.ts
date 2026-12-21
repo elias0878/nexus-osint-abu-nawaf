@@ -119,6 +119,10 @@ export function buildQueries(type: string, value: string): { q: string; term: st
   if (isHandle) {
     return [
       { q: `"${v}"`, term: v },
+      // إشارات/وسوم على TikTok: فيديوهات تذكر المعرّف في أوصافها (دويت/ستيتش/تثبيت) — أثر تعليقاته خارج حسابه
+      { q: `"@${v}" site:tiktok.com`, term: v },
+      // صيّادو إعادة النشر: محتوى TikTok المحذوف يُعاد نشره على يوتيوب/إنستغرام/X/فيسبوك
+      { q: `"${v}" (tiktok OR fyp OR "تيك توك") (site:youtube.com OR site:instagram.com OR site:facebook.com OR site:twitter.com OR site:x.com)`, term: v },
       { q: `"${v}" (site:linkedin.com/in OR site:instagram.com OR site:t.me OR site:tiktok.com OR site:x.com OR site:github.com)`, term: v },
       { q: `"@${v}" OR "u/${v}"`, term: v },
     ];
@@ -169,6 +173,18 @@ const webSearch: ModuleDef = {
       }
     }
     const qs = buildQueries(type, value);
+    // الاسم الظاهر (nickname) بحثاً مستقلاً: يعثر على تعليقات المنشئ ومشاركاته خارج حسابه —
+    // الأسماء الزخرفية تحديداً بصمة فريدة تجدها في شبكات التعليقات (من الكيان أو حسابه التوأم المُغطّى)
+    const kindPre: "phone" | "handle" | "text" = type === "phone" ? "phone" : type === "username" || type.endsWith("_account") ? "handle" : "text";
+    let nick = typeof ctx.entity.data?.nickname === "string" ? (ctx.entity.data.nickname as string).trim() : typeof ctx.entity.data?.name === "string" ? (ctx.entity.data.name as string).trim() : "";
+    if (!nick && kindPre === "handle") {
+      const h0 = value.replace(/^@/, "").toLowerCase();
+      const twin = (await ctx.allEntities()).find((e) => e.type !== "username" && typeof e.data?.nickname === "string" && String(e.value ?? "").toLowerCase().includes(h0));
+      if (twin) nick = String(twin.data.nickname).trim();
+    }
+    if (nick && nick.toLowerCase() !== value.toLowerCase() && [...nick].length >= 3 && /[\p{L}\p{N}]/u.test(nick)) {
+      qs.splice(1, 0, { q: `"${nick}"`, term: nick });
+    }
     const t0 = Date.now();
     const nQueries = Math.min(qs.length, ctx.opts.searchPages >= 2 ? 3 : 2);
     const kind: "phone" | "handle" | "text" = type === "phone" ? "phone" : type === "username" || type.endsWith("_account") ? "handle" : "text";

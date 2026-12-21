@@ -16,7 +16,7 @@
 import { activityProfile, dedupeCandidates, textCandidates, urlToCandidate } from "./helpers";
 import { cdx, archiveHttp } from "./modules-web";
 import { fail, ok, type Candidate, type ModuleCtx, type ModuleDef } from "./types";
-import { http, pool, safeStr } from "./util";
+import { http, pool, readerFetch, safeStr } from "./util";
 
 const CHROME_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -831,41 +831,53 @@ async function ttComments(id: string, signal: AbortSignal, count = 50) {
   }
 }
 
-/** مرآة tikwm (واجهة عامة بلا توقيع): ملف المستخدم + منشوراته — مصدر بديل حين يُمسح الحساب أو يُحجب */
+/** مرآة tikwm (واجهة عامة بلا توقيع): ملف المستخدم + منشوراته — عبر القارئ عند حجب Cloudflare */
 async function tikwmUser(handle: string, signal: AbortSignal): Promise<{ user: J; stats: J; videos: J[] }> {
   const hdrs = { accept: "application/json", "user-agent": CHROME_UA };
-  const parse = (r: { text: string } | null): J => {
-    if (!r?.text || !r.text.trim().startsWith("{")) return {};
+  const parse = (t: string): J => {
+    const m = t.trim().startsWith("{") ? t : t.match(/\{[\s\S]*\}/)?.[0] ?? "";
+    if (!m) return {};
     try {
-      return o(JSON.parse(r.text));
+      return o(JSON.parse(m));
     } catch {
       return {};
     }
   };
-  const [info, posts] = await Promise.all([
-    http(`https://www.tikwm.com/api/user/info?unique_id=${encodeURIComponent(handle)}`, { timeout: 12000, signal, trusted: true, headers: hdrs }).catch(() => null),
-    http(`https://www.tikwm.com/api/user/posts?unique_id=${encodeURIComponent(handle)}&count=30&cursor=0`, { timeout: 15000, signal, trusted: true, headers: hdrs }).catch(() => null),
+  const grab = async (url: string): Promise<J> => {
+    const r = await http(url, { timeout: 12000, signal, trusted: true, headers: hdrs }).catch(() => null);
+    if (r?.text && r.text.trim().startsWith("{") && !/just a moment/i.test(r.text.slice(0, 400))) return parse(r.text);
+    // حجب Cloudflare → القارئ (r.jina.ai) يجلب الاستجابة عبر متصفح حقيقي
+    const rd = await readerFetch(url, { signal, timeout: 25000 }).catch(() => null);
+    return rd ? parse(rd) : {};
+  };
+  const [ji, jp] = await Promise.all([
+    grab(`https://www.tikwm.com/api/user/info?unique_id=${encodeURIComponent(handle)}`),
+    grab(`https://www.tikwm.com/api/user/posts?unique_id=${encodeURIComponent(handle)}&count=30&cursor=0`),
   ]);
-  const dInfo = o(parse(info).data);
-  const dPosts = o(parse(posts).data);
+  const dInfo = o(ji.data);
+  const dPosts = o(jp.data);
   return { user: o(dInfo.user), stats: o(dInfo.stats), videos: a(dPosts.videos) };
 }
 
-/** مرآة Urlebird: تحفظ فيديوهات TikTok (حتى المحذوفة أحياناً) مع أوصافها — ذهب للحسابات المسحوبة */
+/** مرآة Urlebird: تحفظ فيديوهات TikTok (حتى المحذوفة أحياناً) — مباشرة ثم عبر القارئ عند الحجب */
 async function urlebirdVideos(handle: string, signal: AbortSignal): Promise<{ videos: { id: string; desc: string }[]; found: number }> {
-  const r = await http(`https://urlebird.com/user/${encodeURIComponent(handle)}/`, {
-    timeout: 15000,
-    signal,
-    maxBytes: 3_000_000,
-    headers: { "user-agent": CHROME_UA, accept: "text/html" },
-  }).catch(() => null);
-  if (!r?.ok || r.text.length < 500) return { videos: [], found: 0 };
+  const url = `https://urlebird.com/user/${encodeURIComponent(handle)}/`;
+  let text = "";
+  const r = await http(url, { timeout: 15000, signal, maxBytes: 3_000_000, headers: { "user-agent": CHROME_UA, accept: "text/html" } }).catch(() => null);
+  if (r?.ok && r.text.length > 500 && !/just a moment|attention required/i.test(r.text.slice(0, 2000))) text = r.text;
+  if (!text) text = (await readerFetch(url, { signal, timeout: 25000 }).catch(() => null)) ?? "";
+  if (text.length < 200) return { videos: [], found: 0 };
   const out = new Map<string, string>();
-  for (const m of r.text.matchAll(/href="[^"]*\/video\/(\d{15,22})[^"]*"[^>]*>([\s\S]{0,400}?)<\/a>/g)) {
+  for (const m of text.matchAll(/href="[^"]*\/video\/(\d{15,22})[^"]*"[^>]*>([\s\S]{0,400}?)<\/a>/g)) {
     const desc = m[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 300);
     if (!out.has(m[1])) out.set(m[1], desc);
   }
-  for (const m of r.text.matchAll(/\/video\/(\d{15,22})/g)) if (!out.has(m[1])) out.set(m[1], "");
+  // روابط القارئ (Markdown) + أي معرّفات فيديو ظهرت في الصفحة
+  for (const m of text.matchAll(/\]\((https?:[^)\s]*\/video\/(\d{15,22})[^)\s]*)\)/g)) {
+    const near = text.slice(Math.max(0, m.index! - 200), m.index!).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    if (!out.has(m[2])) out.set(m[2], near.slice(-120));
+  }
+  for (const m of text.matchAll(/\/video\/(\d{15,22})/g)) if (!out.has(m[1])) out.set(m[1], "");
   return { videos: [...out.entries()].slice(0, 40).map(([id, desc]) => ({ id, desc })), found: out.size };
 }
 
