@@ -136,6 +136,78 @@ function ValueLink({ type, value }: { type: string; value: string }) {
   return <span dir="ltr">{value}</span>;
 }
 
+/* ----------------------------- بطاقة الملف المنظّمة (2026-12-21) ----------------------------- */
+// ترتيب وعرض الحقول المستخرجة (إحصاءات/تواريخ/إشارات/رؤى) بدل الـ dump الخام فقط
+
+function ProfileCard({ data }: { data: Record<string, unknown> }) {
+  const d = data;
+  const stats = (d.stats ?? d.profile ?? {}) as Record<string, unknown>;
+  const sig = (d.account_signals ?? {}) as Record<string, unknown>;
+  const insights = Array.isArray(d.insights) ? (d.insights as string[]).slice(0, 6) : [];
+  const STAT_LABELS: Record<string, string> = {
+    followerCount: "متابِعون", followers: "متابِعون", followingCount: "متابَعون", following: "متابَعون",
+    heartCount: "إعجابات", heart: "إعجابات", likes: "إعجابات", diggCount: "إعجابات مسبقة",
+    videoCount: "فيديوهات", videos: "فيديوهات", posts: "منشورات", friendCount: "أصدقاء",
+  };
+  const statRows = Object.entries(stats).filter(([k, v]) => typeof v === "number" && STAT_LABELS[k]);
+  const idRows: [string, string][] = [];
+  if (typeof d.nickname === "string" && d.nickname) idRows.push(["الاسم الظاهر", d.nickname]);
+  else if (typeof d.name === "string" && d.name) idRows.push(["الاسم", d.name]);
+  if (typeof d.bio === "string" && d.bio) idRows.push(["السيرة", d.bio]);
+  if (typeof d.created === "string" && d.created) idRows.push(["تاريخ الإنشاء", d.created.slice(0, 19).replace("T", " ")]);
+  if (typeof d.id === "string" && d.id) idRows.push(["المعرّف الداخلي", d.id]);
+  if (typeof d.secUid === "string" && d.secUid) idRows.push(["secUid", `${d.secUid.slice(0, 22)}…`]);
+  if (typeof d.language === "string" && d.language) idRows.push(["اللغة", d.language]);
+  if (d.private === true) idRows.push(["الخصوصية", "🔒 خاص"]);
+  if (d.verified === true) idRows.push(["التوثيق", "✓ موثّق"]);
+  const sigRows: [string, string][] = [];
+  if (sig.handle_never_changed === true) sigRows.push(["المعرّف", "لم يتغيّر قط"]);
+  if (typeof sig.handle_changed_at === "string") sigRows.push(["تغيّر المعرّف", String(sig.handle_changed_at).slice(0, 10)]);
+  if (typeof sig.nickname_changed_at === "string") sigRows.push(["تغيّر الاسم الظاهر", String(sig.nickname_changed_at).slice(0, 10)]);
+  if (typeof sig.following_list === "string") sigRows.push(["قائمة المتابَعين", String(sig.following_list)]);
+  if (!idRows.length && !statRows.length && !insights.length && !sigRows.length) return null;
+  return (
+    <div className="rounded-lg border border-slate-700/70 bg-slate-950/50 p-2">
+      <div className="mb-1.5 font-bold text-slate-300">📋 بطاقة الملف</div>
+      {idRows.length > 0 && (
+        <div className="mb-1.5 space-y-0.5">
+          {idRows.map(([k, v]) => (
+            <div key={k} className="flex gap-2 text-[11px]">
+              <span className="shrink-0 text-slate-500">{k}:</span>
+              <span className="text-slate-200" dir="auto">{v}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {statRows.length > 0 && (
+        <div className="mb-1.5 flex flex-wrap gap-1">
+          {statRows.map(([k, v]) => (
+            <span key={k} className="rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-300 ring-1 ring-slate-700">
+              {STAT_LABELS[k]}: <b className="mono text-cyan-300">{typeof v === "number" ? v.toLocaleString("en") : String(v)}</b>
+            </span>
+          ))}
+        </div>
+      )}
+      {sigRows.length > 0 && (
+        <div className="mb-1.5 flex flex-wrap gap-1">
+          {sigRows.map(([k, v]) => (
+            <span key={k} className="rounded bg-indigo-950/50 px-1.5 py-0.5 text-[10px] text-indigo-300 ring-1 ring-indigo-800/40">🕐 {k}: {v}</span>
+          ))}
+        </div>
+      )}
+      {insights.length > 0 && (
+        <div className="space-y-1 border-t border-slate-800 pt-1.5">
+          {insights.map((s, i) => (
+            <div key={i} className={`rounded px-1.5 py-1 text-[10px] leading-relaxed ${s.startsWith("⚠") ? "bg-amber-950/30 text-amber-200 ring-1 ring-amber-800/40" : "bg-slate-900/80 text-slate-300"}`}>
+              💡 {s}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function InvestigationPage() {
   const params = useParams<{ id: string }>();
   const id = Number(params.id);
@@ -1337,6 +1409,8 @@ export default function InvestigationPage() {
               // eslint-disable-next-line @next/next/no-img-element
               <img src={one.data.avatar} alt="" referrerPolicy="no-referrer" className="h-20 w-20 rounded-xl object-cover" />
             )}
+            {/* بطاقة الملف المنظّمة: إحصاءات/تواريخ/إشارات/رؤى مرتّبة */}
+            <ProfileCard data={one.data} />
             <div className="flex flex-wrap items-center gap-1.5">
               <StatusBadge s={one.ignored ? "ignored" : one.status} />
               <RelBadge r={rel(one)} />

@@ -275,7 +275,8 @@ export function pivotableHandle(type: string, value: string): string | null {
   if (type === "youtube_channel" && /^UC[\w-]{20,}$/.test(h)) return null; // معرّف قناة داخلي لا معرّف مستخدم
   if (type === "facebook_account" && /^\d+$/.test(h)) return null;
   // النقاط مسموحة (إنستغرام/سناب/تيك توك تستخدمها كثيراً) — نرفض فقط ما يشبه نطاقاً كاملاً أو أرقاماً بحتة
-  if (!/^[A-Za-z0-9._\-]{3,30}$/.test(h) || /^\d+$/.test(h) || /\.(com|net|org|io|me|app|dev|social)$/i.test(h) || /^[._-]|[._-]$/.test(h)) return null;
+  // الشرطة السفلية في البداية/النهاية مسموحة (معرّفات حقيقية كـ _vhvb) — نرفض فقط النقطة/الشرطة العائمة
+  if (!/^[A-Za-z0-9._\-]{3,30}$/.test(h) || /^\d+$/.test(h) || /\.(com|net|org|io|me|app|dev|social)$/i.test(h) || /^\.|^\-|[.\-]$/.test(h)) return null;
   return h;
 }
 
@@ -449,7 +450,12 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
   const provisional =
     !isCorr &&
     !manual &&
-    ((cand.origin === "handle_match" && (ACCOUNT_TYPES.has(type) || type === "username") && parentTrusted && !parent.publicFigure && handleEntropy(candHandle) >= 55) ||
+    ((cand.origin === "handle_match" &&
+      (ACCOUNT_TYPES.has(type) || type === "username") &&
+      parentTrusted &&
+      !parent.publicFigure &&
+      // وجود مؤكد عبر API (existence_checked) يُغني عن عتبة التفرّد: الحساب موجود فعلاً — يُحلَّل كاملاً كمرشّح قوي
+      (handleEntropy(candHandle) >= 55 || cand.data?.existence_checked === true)) ||
       (parent.provisional === true && (parent.provisionalHop ?? 1) < 2 && (cand.origin === "self" || cand.origin === "link") && cand.confidence >= 60));
   const provisionalHop = provisional ? (cand.origin === "handle_match" ? 1 : (parent.provisionalHop ?? 1) + 1) : undefined;
   let rel = isCorr

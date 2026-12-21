@@ -321,12 +321,14 @@ const usernameEnum: ModuleDef = {
 
     for (const h of res.hits) {
       const isCorr = h.corroborated;
-      const conf = isCorr ? 90 : h.verifiedMethod === "api" ? baseConf + 3 : baseConf - 3;
+      const apiVerified = h.verifiedMethod === "api";
+      // وجود مؤكد عبر API دليل قوي بحد ذاته: ثقة ≥78 حتى يعبر عتبة الوضع الصارم (62) ويترشّح للتحليل الكامل
+      const conf = isCorr ? 90 : apiVerified ? Math.max(baseConf + 3, 78) : baseConf - 3;
       cands.push({
         type: h.type,
         value: h.type === "account" ? h.url : h.handle,
         label: h.platform,
-        relation: isCorr ? `حساب مؤكّد (${h.corroborationReasons?.[0] ?? "تقاطع هوية"})` : "تطابق اسم مستخدم",
+        relation: isCorr ? `حساب مؤكّد (${h.corroborationReasons?.[0] ?? "تقاطع هوية"})` : apiVerified ? `وجود حساب مؤكد عبر API في ${h.platform}` : "تطابق اسم مستخدم",
         confidence: conf,
         origin: isCorr ? "self" : "handle_match",
         corroborated: isCorr,
@@ -337,6 +339,8 @@ const usernameEnum: ModuleDef = {
           verified_method: h.verifiedMethod,
           handle_entropy: entropy,
           corroborated: isCorr,
+          // علم الوجود المؤكّد: يسمح بالتوسّع والتحليل حتى لو كان المعرّف منخفض التفرّد (مرشّح قوي — لا هوية مؤكّدة)
+          existence_checked: isCorr || apiVerified,
           corroboration_reasons: h.corroborationReasons,
           displayName: h.displayName,
           bio: h.bio,
@@ -347,6 +351,11 @@ const usernameEnum: ModuleDef = {
           created: h.created,
         },
       });
+      // صفحة الملف نفسها كيان قابل للقراءة والتعدين (web_content) — تفرّع أعمق من الإصابة المؤكّدة
+      if ((isCorr || apiVerified) && h.url && h.type === "account") {
+        const pc = urlToCandidate(h.url, isCorr ? 88 : 74, isCorr ? "self" : "handle_match", `صفحة ملف ${h.platform} (وجود مؤكد)`);
+        if (pc) cands.push({ ...pc, data: { ...(pc.data ?? {}), platform: h.platform, category: h.category, existence_checked: true, kind: "profile_page", source_hit: h.url } });
+      }
       // إن كان الحساب مؤكّداً من لحظة المسح (مثلاً عبر براهين Keybase أو روابط HuggingFace/Dev.to/Linktree)، نُشعّب روابطه وبريده فوراً!
       if (isCorr || entropy >= 78) {
         if (h.email) {
