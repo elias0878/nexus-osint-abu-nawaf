@@ -99,6 +99,8 @@ export interface HttpOpts {
   signal?: AbortSignal;
   /** السماح بالواجهات الموثوقة المعروفة دون استعلام DNS إضافي */
   trusted?: boolean;
+  /** تعطيل الكاش المشترك لهذا الطلب (قراءات يجب أن تكون حيّة) */
+  noCache?: boolean;
 }
 
 export interface HttpRes {
@@ -110,7 +112,81 @@ export interface HttpRes {
   bytes?: Uint8Array;
 }
 
+/* ----------------------------- كاش الضغط المشترك (2026-12-21) ----------------------------- */
+// كاش GET مشترك + توحيد الطلبات المتزامنة: نفس الرابط يُجلب مرة واحدة لجميع الوحدات والدفعة
+// الواحدة (الوحدات كانت تعيد جلب نفس الصفحة/اللقطة عشرات المرات) ← ضغط أقل وسرعة أعلى وأخطاء أقل.
+// الكاش داخل الذاكرة (يصمد عبر دفعات instance واحدة) والطلبات المحمية بالمفاتيح لا تُخزَّن أبداً.
+
+const pageCache = new Map<string, { res: HttpRes; exp: number }>();
+const inflight = new Map<string, Promise<HttpRes>>();
+const CACHE_TTL_OK = 10 * 60_000;
+const CACHE_TTL_NEG = 4 * 60_000;
+const CACHE_MAX = 1500;
+
+function cacheableReq(o: HttpOpts): boolean {
+  if (o.noCache || o.body) return false;
+  const m = o.method ?? "GET";
+  if (m !== "GET" && m !== "HEAD") return false;
+  const h = o.headers ?? {};
+  for (const k of Object.keys(h)) {
+    if (/authorization|cookie|api-?key|x-api/i.test(k)) return false;
+  }
+  return true;
+}
+
+function raceAbort<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return p;
+  return Promise.race([
+    p,
+    new Promise<T>((_, rej) => {
+      if (signal.aborted) return rej(new Error("أُلغي الطلب"));
+      signal.addEventListener("abort", () => rej(new Error("أُلغي الطلب")), { once: true });
+    }),
+  ]);
+}
+
 export async function http(url: string, o: HttpOpts = {}): Promise<HttpRes> {
+  if (!cacheableReq(o)) return httpDirect(url, o);
+  const key = `${o.method ?? "GET"} ${url}`;
+  const hit = pageCache.get(key);
+  if (hit) {
+    if (hit.exp > Date.now()) return hit.res;
+    pageCache.delete(key);
+  }
+  const flying = inflight.get(key);
+  if (flying) return raceAbort(flying, o.signal);
+  // الجلب المشترك ينفَّذ بمهلته الذاتية (لا يُلغى بميل أحدهم) — يبقى الناتج دافئاً للبقية
+  const p = httpDirect(url, { ...o, signal: undefined });
+  inflight.set(key, p);
+  try {
+    const res = await p;
+    pageCache.set(key, { res, exp: Date.now() + (res.ok ? CACHE_TTL_OK : CACHE_TTL_NEG) });
+    if (pageCache.size > CACHE_MAX) pageCache.delete(pageCache.keys().next().value as string);
+    return res;
+  } finally {
+    inflight.delete(key);
+  }
+}
+
+/** نسخة أرشيفية خام من Wayback (id_) — آخر حلول قراءة الصفحة المحجوبة بعد المباشر والقارئ */
+export async function waybackSnapshot(url: string, signal?: AbortSignal): Promise<string | null> {
+  try {
+    const r = await http(`https://web.archive.org/web/2id_/${url}`, {
+      trusted: true,
+      timeout: 20000,
+      signal,
+      maxBytes: 2_500_000,
+      headers: { accept: "text/html,application/xhtml+xml,*/*;q=0.5" },
+    });
+    if (!r.ok || !r.text || r.text.length < 300) return null;
+    if (/Wayback Machine has not archived|"error":\s*404/i.test(r.text.slice(0, 600))) return null;
+    return r.text;
+  } catch {
+    return null;
+  }
+}
+
+async function httpDirect(url: string, o: HttpOpts = {}): Promise<HttpRes> {
   const timeout = o.timeout ?? 12000;
   let cur = url;
   const method = o.method ?? "GET";

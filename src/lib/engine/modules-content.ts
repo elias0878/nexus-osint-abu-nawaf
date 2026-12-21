@@ -42,7 +42,9 @@ import {
   isGenericName,
   UA,
   sleep,
+  waybackSnapshot,
 } from "./util";
+import { mineTextEntities } from "@/lib/detect";
 
 const SOCIAL_TYPES = [
   "instagram_account",
@@ -204,6 +206,17 @@ function contentFromReader(
   };
 }
 
+/** مرشحات منجم الكيانات العالمي (2026-12-21) — تعدين أي نص (صفحة/مستند) إلى كيانات مصنّفة */
+function minedCandidates(text: string, relation: string, confidence: number): Candidate[] {
+  return mineTextEntities(text).map((m) => ({
+    type: m.type,
+    value: m.value,
+    relation,
+    confidence,
+    origin: "link" as const,
+  }));
+}
+
 async function fetchDoc(
   url: string,
   signal: AbortSignal,
@@ -353,6 +366,10 @@ const webContent: ModuleDef = {
           confidence: 60,
           origin: "link",
         });
+      // تعدين عميق للمستند (2026-12-21): كل روابط/هواتف/IP/محافظ/معرّفات داخل نص الملف
+      for (const u of d.urls ?? [])
+        cands.push({ type: "url", value: u, relation: "رابط داخل المستند", confidence: 58, origin: "link" });
+      cands.push(...minedCandidates(`${d.text_excerpt ?? ""}\n${(d.urls ?? []).join("\n")}`, "استُخرج من نص المستند", 58));
       return ok(
         { url, kind: "document", document: d },
         dedupeCandidates(cands),
@@ -402,6 +419,30 @@ const webContent: ModuleDef = {
         }
         tried.reader = "ok";
       } else tried.reader = "لا محتوى (أو صفحة دخول)";
+    }
+
+    // 3.5) نسخة Wayback الأرشيفية (id_) — أخير حلول القراءة للصفحات المحجوبة (2026-12-21):
+    // المباشر ← القارئ ← نسخة الأرشيف — يرفع نسبة نجاح القراءة ويقلل أخطاء «تعذّرت قراءة الصفحة».
+    if (!c || (c.thin && !c.posts.length && !c.profile)) {
+      const wb = await waybackSnapshot(url, ctx.signal);
+      if (wb) {
+        const wc = extractContent(wb, `https://web.archive.org/web/2/${url}`);
+        if (!c || wc.word_count > c.word_count) {
+          c = c
+            ? {
+                ...c,
+                ...wc,
+                posts: c.posts.length ? c.posts : wc.posts,
+                profile: c.profile ?? wc.profile,
+                trackers: c.trackers,
+                feeds: c.feeds,
+                media: [...c.media, ...wc.media],
+              }
+            : wc;
+          engine = "wayback";
+        }
+        tried.wayback = `ok (${wc.word_count} كلمة)`;
+      } else tried.wayback = "لا نسخة مؤرشفة";
     }
     if (!c) return fail(`تعذّرت قراءة الصفحة — ${tried.live}`, { url, tried });
 
@@ -455,6 +496,8 @@ const webContent: ModuleDef = {
       70,
       "قارئ المحتوى",
     );
+    // تعدين عميق لنص الصفحة (2026-12-21): IP/محافظ/معرّفات/هواتف إضافية يفوّتها التحليل البنيوي
+    cands.push(...minedCandidates(`${c.main_text}\n${c.headings.join("\n")}`, "استُخرج من نص الصفحة", 52));
     for (const d of docs) {
       if ("error" in d) continue;
       for (const who of [d.author, d.last_modified_by]) {
@@ -468,6 +511,11 @@ const webContent: ModuleDef = {
             data: { doc: d.url },
           });
       }
+      // تعدين كل مستند مرتبط (2026-12-21): روابط + كيانات من نص الملف
+      for (const u of d.urls ?? [])
+        cands.push({ type: "url", value: u, relation: "رابط داخل مستند مرتبط", confidence: 56, origin: "link", data: { doc: d.url } });
+      for (const m of minedCandidates(d.text_excerpt ?? "", "استُخرج من نص مستند مرتبط", 56))
+        cands.push({ ...m, data: { doc: d.url } });
     }
     const dates = posts.map((p) => p.at).filter(Boolean);
 

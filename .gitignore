@@ -25,3 +25,5 @@ project.zip
 
 # generated at prebuild
 vendor/
+.vercel
+.env*

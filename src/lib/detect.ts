@@ -629,19 +629,95 @@ export function detectTypeExplained(raw: string): { type: EntityType; confidence
   return { type, confidence, reason, alternatives: Array.from(alt).slice(0, 6) };
 }
 
-/** يفصل نصاً متعدد الأهداف (أسطر/فواصل/فاصلة منقوطة) */
+/** يفصل نصاً متعدد الأهداف (أسطر/فواصل/فاصلة منقوطة) — ويستخرج الكيانات الضمنية من الكتل الحرة */
 export function parseSeeds(text: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
+  const push = (v: string) => {
+    const k = v.trim().toLowerCase();
+    if (!k || seen.has(k)) return;
+    seen.add(k);
+    out.push(v.trim());
+  };
+  // (1) الأجزاء التقليدية: المصنَّفة أو القصيرة تبقى كما هي — والكتل غير المفيدة (فقرات ملصوقة) تُستبعد
   for (const part of text.split(/[\n\r;،,]+/)) {
     const v = part.trim();
     if (!v) continue;
-    const k = v.toLowerCase();
-    if (seen.has(k)) continue;
-    seen.add(k);
-    out.push(v);
+    const typed = detectTypeExplained(v).type !== "keyword";
+    if (typed || v.length <= 60) push(v);
   }
+  // (2) منجم الكيانات العالمي (2026-12-21): نص حر (تقرير/ملف/صفحة ملصوقة) ← كل بريد/هاتف/رابط/نطاق/IP/محفظة/معرّف بداخله
+  for (const m of mineTextEntities(text)) push(m.value);
   return out.slice(0, 20);
+}
+
+/* ----------------------------- منجم الكيانات العالمي ----------------------------- */
+
+export interface MinedEntity {
+  type: EntityType;
+  value: string;
+}
+
+/**
+ * يستخرج كل الكيانات المفيدة من نص حر (لصق يدوي · نص ملف · صفحة · تقرير):
+ * رابط · بريد · هاتف دولي · IP · محفظة/ENS · معرّف @ · نطاق.
+ * يعمل في المتصفح والخادم (بلا اعتماديات خادم) — تُستخدم في استيعاب البذور وتعدين المستندات والصفحات.
+ */
+export function mineTextEntities(text: string, cap = 60): MinedEntity[] {
+  const out: MinedEntity[] = [];
+  const seen = new Set<string>();
+  const push = (type: EntityType, value: string) => {
+    const v = value.trim();
+    if (!v || v.length > 300) return;
+    const k = `${type}:${v.toLowerCase()}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    out.push({ type, value: v });
+    return out.length >= cap;
+  };
+  if (!text) return out;
+  const t = text.slice(0, 1_500_000);
+
+  // روابط
+  for (const m of t.matchAll(/https?:\/\/[^\s"'<>()\][\\]+/g)) {
+    if (push("url", m[0].replace(/[.,;:!?)'"`]+$/, ""))) return out;
+  }
+  // بريد
+  for (const m of t.matchAll(/(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}(?![A-Za-z0-9._%+-])/g)) {
+    if (push("email", m[0].toLowerCase())) return out;
+  }
+  // هواتف دولية (+ / 00) — تحقق libphonenumber يمنع الإيجابيات الكاذبة
+  for (const m of t.matchAll(/(?<![\w.])((?:\+|00)\d{1,3}[\s.\-()]?\d{2,4}(?:[\s.\-()]?\d{2,4}){2,4})(?!\w)/g)) {
+    const cleaned = m[1].replace(/[^\d+]/g, "");
+    const parsed = parsePhoneNumberFromString(cleaned);
+    if (parsed?.isValid() && push("phone", parsed.number)) return out;
+  }
+  // IPv4 (مع استبعاد الأجزاء من سلاسل أطول)
+  for (const m of t.matchAll(/(?<![\w.])(\d{1,3}(?:\.\d{1,3}){3})(?![\w.])/g)) {
+    const parts = m[1].split(".");
+    if (parts.every((p) => Number(p) <= 255) && m[1] !== "0.0.0.0" && push("ip", m[1])) return out;
+  }
+  // محافظ: ETH · BTC Bech32 · ENS
+  for (const m of t.matchAll(/(?<![A-Za-z0-9/])(0x[a-fA-F0-9]{40})(?![A-Za-z0-9])/g)) {
+    const a = m[1].toLowerCase();
+    if (/^0x0+$|^0xdead0+|^0xffffffff/.test(a)) continue;
+    if (push("crypto", a)) return out;
+  }
+  for (const m of t.matchAll(/(?<![A-Za-z0-9])(bc1[ac-hj-np-z02-9]{25,59})(?![A-Za-z0-9])/g)) {
+    if (push("crypto", m[1])) return out;
+  }
+  for (const m of t.matchAll(/(?<![\w.-])([a-z0-9-]{3,40}\.eth)(?![\w-])/g)) {
+    if (push("crypto", m[1])) return out;
+  }
+  // معرّفات @ (تستبعد أجزاء البريد تلقائياً عبر الشرط السابق)
+  for (const m of t.matchAll(/(?:^|[\s(["'`])@([A-Za-z0-9_]{3,30})\b/g)) {
+    if (push("username", m[1])) return out;
+  }
+  // نطاقات عارية (بامتدادات معروفة — تستبعد أسماء الملفات)
+  for (const m of t.matchAll(/(?<![\w@./-])([a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|co|me|dev|app|info|biz|xyz|online|site|store|tech|ai|ly|sh|tv|us|uk|de|fr|ru|cn|jp|sa|ae|ye|eg|ma|iq|jo|kw|qa|om|bh)\b)/gi)) {
+    if (push("domain", m[1].toLowerCase())) return out;
+  }
+  return out;
 }
 
 /** تطبيع قيمة الكيان إلى صيغتها المعيارية + مفتاح فريد */
