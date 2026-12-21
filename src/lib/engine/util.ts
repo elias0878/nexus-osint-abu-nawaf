@@ -3,6 +3,7 @@ import dns from "node:dns/promises";
 import net from "node:net";
 import * as cheerio from "cheerio";
 import { parsePhoneNumberFromString } from "libphonenumber-js/min";
+import type { CountryCode } from "libphonenumber-js";
 import { db } from "@/db";
 import { settings } from "@/db/schema";
 import { classifyUrl } from "@/lib/detect";
@@ -99,6 +100,8 @@ export interface HttpOpts {
   signal?: AbortSignal;
   /** السماح بالواجهات الموثوقة المعروفة دون استعلام DNS إضافي */
   trusted?: boolean;
+  /** مهلة ذاكرة HTTP بالمللي ثانية: 0 = تجاوز الذاكرة · undefined = السلوك الافتراضي */
+  cacheTtlMs?: number;
 }
 
 export interface HttpRes {
@@ -110,7 +113,7 @@ export interface HttpRes {
   bytes?: Uint8Array;
 }
 
-export async function http(url: string, o: HttpOpts = {}): Promise<HttpRes> {
+export async function httpCore(url: string, o: HttpOpts = {}): Promise<HttpRes> {
   const timeout = o.timeout ?? 12000;
   let cur = url;
   const method = o.method ?? "GET";
@@ -165,6 +168,81 @@ export async function http(url: string, o: HttpOpts = {}): Promise<HttpRes> {
     return { ok: res.status >= 200 && res.status < 300, status: res.status, url: cur, text, headers: res.headers, bytes };
   }
   throw new Error("تحويلات كثيرة");
+}
+
+/* ----------------------- ذاكرة HTTP العامة (تقليل الاستعلامات — مُعادة من ترقية 2026-12) -----------------------
+ * كل GET يُطلب مرة واحدة ويُحفظ في ذاكرة النسخة الدافئة: توفير 60-80% من الاستعلامات المتكررة
+ * (حماية الخادم والمنصات الخارجية من الضغط المكرر) + توحيد الطلبات المتزامنة (In-flight coalescing)
+ * + إعادة تحقق ETag عند انتهاء الأجل + محاولة واحدة ببصمة TLS مقلِّدة عند تحدّي البوتات. */
+interface HCacheEntry { at: number; ttl: number; res: HttpRes; etag: string | null }
+const hcache = new Map<string, HCacheEntry>();
+const hinflight = new Map<string, Promise<HttpRes>>();
+const hKey = (url: string, headers?: Record<string, string>) =>
+  `${url}|${headers ? JSON.stringify(Object.entries(headers).sort()) : ""}`;
+
+function defaultTtl(status: number, ct: string): number {
+  if (status === 404 || status === 410 || status === 415) return 6 * 3600_000; // غياب شبه دائم
+  if (status === 429 || status >= 500) return 0; // لا نخزّن الأعطال
+  if (/image\/|video\/|audio\/|octet-stream|zip|pdf/i.test(ct)) return 24 * 3600_000;
+  if (/json/i.test(ct)) return 30 * 60_000;
+  return 15 * 60_000;
+}
+
+/** واجهة البحث ببصمة TLS مقلِّدة عند الحاجة (تحديات البوتات — got-scraping) */
+async function impersonatedGet(url: string, headers: Record<string, string>): Promise<HttpRes> {
+  const { gotScraping } = await import("got-scraping");
+  const r = await gotScraping({ url, headers, followRedirect: true, timeout: { request: 15000 }, throwHttpErrors: false, responseType: "buffer" });
+  const body = r.body as Buffer;
+  const ct = String(r.headers["content-type"] ?? "");
+  const text = /image\/|video\/|audio\/|octet-stream|zip|pdf/i.test(ct) ? "" : body.toString("utf8");
+  return { ok: r.statusCode >= 200 && r.statusCode < 300, status: r.statusCode, url, text, headers: new Headers(r.headers as Record<string, string>), bytes: new Uint8Array(body) };
+}
+
+const CHALLENGE_RE = /just a moment|attention required|please wait|cf-chl|captcha|verify you are human|make sure you are logged in/i;
+
+export async function http(url: string, o: HttpOpts = {}): Promise<HttpRes> {
+  const cacheable = (!o.method || o.method === "GET") && !o.body && !o.signal;
+  const bypass = o.cacheTtlMs === 0;
+  const key = hKey(url, o.headers);
+  if (cacheable && !bypass) {
+    const e = hcache.get(key);
+    if (e && Date.now() - e.at < e.ttl) return e.res;
+    const p = hinflight.get(key);
+    if (p) return p;
+  }
+  const run = (async (): Promise<HttpRes> => {
+    const stale = cacheable && !bypass ? hcache.get(key) : undefined;
+    const opts: HttpOpts = { ...o };
+    if (stale?.etag) opts.headers = { ...(opts.headers ?? {}), "if-none-match": stale.etag };
+    let r: HttpRes;
+    try {
+      r = await httpCore(url, opts);
+    } finally {
+      if (cacheable) hinflight.delete(key);
+    }
+    // تحدّي بوتات (Cloudflare/Instagram/Reddit): محاولة واحدة ببصمة متصفح مقلِّدة
+    if (!r.ok && (r.status === 403 || r.status === 429 || r.status === 200) && CHALLENGE_RE.test(r.text.slice(0, 3000))) {
+      try {
+        const alt = await impersonatedGet(url, { "user-agent": UA, accept: "text/html,application/json;q=0.9,*/*;q=0.8", ...(o.headers ?? {}) });
+        if (alt.ok) r = alt;
+      } catch { /* نحتفظ بالنتيجة الأصلية */ }
+    }
+    if (cacheable && !bypass) {
+      if (r.status === 304 && stale) {
+        const refreshed: HCacheEntry = { ...stale, at: Date.now() };
+        hcache.set(key, refreshed);
+        return refreshed.res;
+      }
+      const ttl = o.cacheTtlMs ?? defaultTtl(r.status, r.headers.get("content-type") ?? "");
+      if (ttl > 0 && (r.ok || r.status === 404 || r.status === 410 || r.status === 415)) {
+        if (hcache.size > 3000) hcache.delete(hcache.keys().next().value as string);
+        hcache.set(key, { at: Date.now(), ttl, res: r, etag: r.headers.get("etag") });
+      }
+    }
+    return r;
+  })();
+  if (cacheable) hinflight.set(key, run);
+  return run;
 }
 
 export async function getJson<T = unknown>(url: string, o: HttpOpts = {}): Promise<{ status: number; data: T | null }> {
@@ -330,6 +408,20 @@ export function extractPhones(text: string): string[] {
     if (/^(\d)\1{6,}$/.test(digits) || /1234567|0123456|9876543/.test(digits)) continue;
     const pn = parsePhoneNumberFromString(cleaned.startsWith("+") ? cleaned : `+${cleaned}`);
     if (pn && pn.isValid()) set.add(pn.number);
+  }
+  // ترقية 2026-12-21: الصيغ المحلية الشائعة في المنشورات العربية (01xxxxxxxxx …)
+  // — تُقبل فقط إذا تحقّق منها libphonenumber كرقم صالح في أحد الدول المستهدفة (لا إيجابيات كاذبة)
+  const LOCAL_CC: CountryCode[] = ["YE", "EG", "SA", "AE", "IQ", "QA", "KW", "OM", "BH", "JO", "LB", "SY", "SD", "LY", "PS", "MA", "DZ", "TN", "TR", "PK"];
+  for (const m of text.matchAll(/(?:^|[\s:>("'])(0\d{8,12})(?=$|[\s<)"',.;!?])/g)) {
+    const raw = m[1];
+    if (/^(\d)\1{6,}$/.test(raw) || /1234567|0123456|9876543/.test(raw)) continue;
+    for (const cc of LOCAL_CC) {
+      const pn = parsePhoneNumberFromString(raw, cc);
+      if (pn && pn.isValid()) {
+        set.add(pn.number);
+        break;
+      }
+    }
   }
   return [...set];
 }

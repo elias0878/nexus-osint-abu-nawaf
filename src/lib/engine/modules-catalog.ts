@@ -5,7 +5,7 @@ import * as cheerio from "cheerio";
 import wmnBundled from "./data/wmn-data.json";
 import { classifyUrl } from "@/lib/detect";
 import { decodeEntities } from "@/lib/format";
-import { dedupeCandidates, isNoiseValue, textCandidates, urlToCandidate } from "./helpers";
+import { dedupeCandidates, isNoiseValue, mineTextCandidates, textCandidates, urlToCandidate } from "./helpers";
 import { fail, ok, type Candidate, type ModuleDef, type ModuleOutput } from "./types";
 import { getJson, handleEntropy, hitRelevance, hostOf, http, pool } from "./util";
 
@@ -594,7 +594,24 @@ async function redditViaArcticShift(u: string, signal: AbortSignal, blockedStatu
       external_links: Array.from(links).slice(0, 30),
       recent_titles: (posts?.data?.data ?? []).slice(0, 10).map((p) => decodeEntities(p.title ?? "")),
     },
-    [],
+    (() => {
+      // ترقية 2026-12-21: حتى مسار الأرشيف يُتفرّع منه (روابط + عناوين المنشورات)
+      const cands: Candidate[] = [];
+      for (const lk of Array.from(links).slice(0, 12)) {
+        const c = urlToCandidate(lk, 46, "engage", "رابط خارجي في منشور Reddit (أرشيف)");
+        if (c) cands.push({ ...c, corroborated: false });
+      }
+      cands.push(
+        ...mineTextCandidates(
+          (posts?.data?.data ?? []).slice(0, 60).map((p) => decodeEntities(p.title ?? "")).join("\n"),
+          50,
+          "engage",
+          "عناوين منشورات Reddit (أرشيف)",
+          { platformType: "username", maxHandles: 6, skipUrls: true },
+        ),
+      );
+      return dedupeCandidates(cands);
+    })(),
     { engine: "arctic-shift", entityPatch: last ? { lastActive: new Date(last * 1000).toISOString().slice(0, 10) } : undefined },
   );
 }
@@ -643,6 +660,16 @@ const redditOsint: ModuleDef = {
     const cands: Candidate[] = [];
     const desc = decodeEntities(a.subreddit?.public_description ?? "");
     if (desc && ctx.entity.data?.corroborated) cands.push(...textCandidates(desc, 70, "link", "رابط في وصف حساب Reddit"));
+    // ترقية 2026-12-21: الروابط الخارجية المنشورة تصبح كيانات + تعدين نصوص المنشورات والتعليقات
+    for (const lk of Array.from(links).slice(0, 12)) {
+      const c = urlToCandidate(lk, 50, "engage", "رابط خارجي في منشور Reddit");
+      if (c) cands.push({ ...c, corroborated: false });
+    }
+    const redditCorpus = items
+      .slice(0, 60)
+      .map((it) => `${it.data.title ?? ""} ${it.data.selftext ?? ""} ${it.data.body ?? ""}`)
+      .join("\n");
+    cands.push(...mineTextCandidates(redditCorpus, 54, "engage", "نص منشورات وتعليقات Reddit", { platformType: "username", maxHandles: 8, skipUrls: true }));
     return ok(
       {
         username: a.name ?? u,

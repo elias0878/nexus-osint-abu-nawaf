@@ -7,6 +7,7 @@ import {
   fullAvatar,
   isoDate,
   mentionCandidates,
+  mineTextCandidates,
   profileUrlFor,
   isPlatformSuggestionDenied,
   textCandidates,
@@ -778,6 +779,9 @@ const xOsint: ModuleDef = {
         if (c && c.type !== "domain") cands.push(c);
         else if (c) cands.push({ ...c, origin: "search", confidence: 44 });
       }
+      // ترقية 2026-12-21: تعدين نص التغريدات كلها (بريد/هاتف/حسابات مذكورة) —
+      // كانت الروابط فقط تُستخرج والتغريدات تُخزَّن دون أن يُتفرّع منها
+      cands.push(...mineTextCandidates(text, 56, "engage", "نص تغريدات الحساب", { platformType: "x_account", maxHandles: 10, skipUrls: true }));
     }
     return ok(
       {
@@ -891,6 +895,8 @@ const xEngagement: ModuleDef = {
         origin: "engage" as const,
         data: { interactions: v.n, kinds: [...v.kinds] },
       }));
+    // ترقية 2026-12-21: تعدين نص التغريدات (بريد/هاتف/محافظ/روابط) — التفاعلات مغطاة أعلاه
+    cands.push(...mineTextCandidates(own.map((s) => s.text).join("\n"), 52, "engage", "نص تغريدات الحساب", { skipUrls: true }));
     return ok(
       {
         handle: h,
@@ -1724,9 +1730,24 @@ const socialActivity: ModuleDef = {
         const validName = !isGenericName(cleanedName) && !isBoilerplate(cleanedName) ? cleanedName : undefined;
         const gate = await gateHandleCollision(ctx, { displayName: validName, bio: pg.description, avatarUrl: pg.ogImage });
         const stat = (pg.description || "").match(/([\d.,KMB]+)\s*(?:Followers|متابع)/i)?.[1];
+        // ترقية 2026-12-21: مسار قراءة الصفحة كان يُرجع صفر مرشّح — الآن يُتعَدَّن الاسم والوصف
+        // والبريد/الهاتف داخله والحسابات المعلنة (rel=me/JSON-LD) لتصبح كيانات تتفرّع
+        const fbCands: Candidate[] = [];
+        if (gate.allowIdentityPivot) {
+          if (validName && looksLikeRealName(validName)) {
+            fbCands.push({ type: "name", value: validName.slice(0, 80), relation: "الاسم الظاهر في صفحة الحساب", confidence: gate.corroborated ? 80 : 58, origin: "self", corroborated: gate.corroborated });
+          }
+          fbCands.push(...textCandidates(pg.description ?? "", gate.corroborated ? 78 : 60, "link", "وصف صفحة الحساب"));
+          for (const e of (pg.emails ?? []).slice(0, 5)) fbCands.push({ type: "email", value: e, relation: "بريد في صفحة الحساب", confidence: gate.corroborated ? 80 : 60, origin: "link" });
+          for (const ph of (pg.phones ?? []).slice(0, 3)) fbCands.push({ type: "phone", value: ph, relation: "هاتف في صفحة الحساب", confidence: gate.corroborated ? 76 : 56, origin: "link" });
+          for (const s of (pg.socials ?? []).filter((x) => !(x as { suggested?: boolean }).suggested).slice(0, 10)) {
+            fbCands.push({ type: s.type, value: s.value, label: s.platform, relation: "حساب معلن في صفحة الحساب", confidence: gate.corroborated ? 78 : 58, origin: "link", data: { platform: s.platform, url: s.url } });
+          }
+          if (pg.ogImage) fbCands.push({ type: "image", value: pg.ogImage, label: "صورة الصفحة", relation: "صورة الحساب", confidence: 72, origin: "self", corroborated: gate.corroborated, data: { kind: "avatar", dhash: gate.patch.avatarDhash } });
+        }
         return ok(
           { platform: classifyUrl(url)?.platform ?? type, name: validName, bio: pg.description, avatar: pg.ogImage, followers_text: stat, corroborated: gate.corroborated },
-          [],
+          dedupeCandidates(fbCands),
           {
             engine: "page-meta",
             entityPatch: { displayName: validName, bio: pg.description || undefined, avatar: pg.ogImage || undefined, url, ...gate.patch },
@@ -1740,6 +1761,19 @@ const socialActivity: ModuleDef = {
     const gate = await gateHandleCollision(ctx, { displayName: act.name, bio: act.bio, avatarUrl: act.avatar });
     // الأصدقاء/المتابَعون جداول داخل نتيجة الحساب (friends) — لا تُضاف كعقد في الخريطة؛ ولحساب غير مؤكّد لا تُحفظ أصلاً
     const friendCands: Candidate[] = [];
+    // ترقية 2026-12-21: المسار الأساسي كان يُرجع صفر مرشّح دائماً — يُتعَدَّن الآن الاسم والوصف
+    // (بريد/هاتف/روابط) والصورة ليتفرّع الخريطة من بيانات النشاط الفعلية
+    if (gate.allowIdentityPivot) {
+      if (act.name && !isGenericName(act.name, String(value)) && looksLikeRealName(act.name)) {
+        friendCands.push({ type: "name", value: act.name.slice(0, 80), relation: `الاسم الظاهر في ${act.platform}`, confidence: gate.corroborated ? 84 : 60, origin: "self", corroborated: gate.corroborated });
+      }
+      if (act.bio && !isBoilerplate(act.bio)) {
+        friendCands.push(...textCandidates(act.bio, gate.corroborated ? 80 : 62, "link", `السيرة في ${act.platform}`));
+      }
+      if (act.avatar) {
+        friendCands.push({ type: "image", value: act.avatar, label: `صورة ${act.platform}`, relation: "صورة الحساب", confidence: 82, origin: "self", corroborated: gate.corroborated, data: { kind: "avatar", dhash: gate.patch.avatarDhash } });
+      }
+    }
     return ok(
       { ...act, friends: ctx.opts.scope.collect.friends && gate.corroborated ? (act.friends ?? []).slice(0, 200) : [], friends_total_listed: act.friends?.length ?? 0, corroborated: gate.corroborated },
       friendCands,

@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { settings } from "@/db/schema";
+import { setToolsCooldown } from "./module-stats";
 
 /* =============================== مسارات التشغيل =============================== */
 
@@ -779,14 +780,19 @@ async function freeSpace(log: (s: string) => void) {
   if (freed > 3_000_000) log(`🧹 تحرير ${(freed / 1048576).toFixed(0)}MB من المخلفات (المتبقي: ${freeMB().toFixed(0)}MB)`);
 }
 
-/** يضمن مساحة كافية قبل تثبيت جديد (حد أدنى ~120MB) */
+/** يضمن مساحة كافية قبل تثبيت جديد (حد أدنى ~120MB) — ترقية 2026-12-21:
+ *  عند فشل كل محاولات التحرير نُوقف الأدوات الخارجية 10 دقائق (cooldown في القاعدة)
+ *  ونرمي خطأ سياسة واضح بدل محاولة التثبيت التي تنتهي بـENOSPC كل مرة وتحرق الزمن والقرص. */
 export async function ensureSpace(log: (s: string) => void, needMB = 120) {
   if (freeMB() >= needMB) return;
   await freeSpace(log);
   if (freeMB() >= needMB) return;
   // الضغط الشديد: نحذف الحزم الاختيارية الثقيلة (كل أداة أعادت تثبيت اعتمادياتها عند الحاجة)
   await slimForSpace(log, needMB);
-  if (freeMB() < needMB) log(`⚠ المساحة الحرة ${freeMB().toFixed(0)}MB (المطلوب ~${needMB}MB) — تُحرَّر أذكى مع كل تثبيت`);
+  if (freeMB() >= needMB) return;
+  const have = Math.round(freeMB());
+  await setToolsCooldown();
+  throw new Error(`POLICY_SPACE: مساحة غير كافية للتثبيت (${have}MB متوفر مقابل ~${needMB}MB مطلوبة) — أُوقفت الأدوات الخارجية 10 دقائق تلقائياً لحماية الخادم`);
 }
 
 /** حزم ثقيلة غير أساسية لأي أداة CLI: pandas/numpy (تستخدمهما sherlock اختيارياً للتجميع) —

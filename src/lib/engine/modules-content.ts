@@ -22,6 +22,7 @@ import {
 import {
   profileUrlFor,
   textCandidates,
+  mineTextCandidates,
   dedupeCandidates,
   activityProfile,
 } from "./helpers";
@@ -291,6 +292,18 @@ function contentCandidates(
         origin,
         terminal: true,
       });
+    // ترقية 2026-12-21: تعدين نص كل منشور (بريد/هاتف/حسابات مذكورة/روابط) — كانت النصوص تُخزَّن دون أن يُتفرّع منها
+    if (p.text && p.text.length >= 12) {
+      out.push(
+        ...mineTextCandidates(
+          p.text.slice(0, 2000),
+          Math.max(38, base - (own ? 8 : 16)),
+          origin,
+          `${tag}: نص منشور${p.at ? ` ${p.at.slice(0, 10)}` : ""}`,
+          { platformType: "username", maxHandles: 6, skipUrls: true },
+        ),
+      );
+    }
   }
   if (ctx.opts.scope.collect.media) {
     const imgs = [
