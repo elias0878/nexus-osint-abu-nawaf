@@ -11,7 +11,7 @@ import { after } from "next/server";
 import { randomUUID } from "node:crypto";
 import type { AnchorProfile, Candidate, CtxEntity, ModuleCtx, ModuleDef, ModuleOutput, Origin } from "./types";
 import { bumpKeyUse } from "./key-usage";
-import { fetchAvatarDhash, getKeys, handleEntropy, hostOf, isGenericName, looksLikeRealName } from "./util";
+import { fetchAvatarDhash, getKeys, handleEntropy, hostOf, isBoilerplate, isGenericName, looksLikeRealName } from "./util";
 import { recordModuleStat, setToolsCooldown, toolsCoolingDown } from "./module-stats";
 
 type Opts = InvOptions & { scope: Scope };
@@ -539,6 +539,8 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
     origin: cand.origin,
     ...(driftBlocked && processable ? { expand_blocked: "أصل غير مؤكّد — لم يُوسَّع تلقائياً (شغّله يدوياً عند الحاجة)" } : {}),
   };
+  // bio جاهز من أي وحدة (غلاف Pinterest «Skip to content»/نصوص Roblox…) — يُرفض مركزياً عند كل مسار كتابة
+  if (typeof data.bio === "string" && isBoilerplate(data.bio)) delete data.bio;
 
   const inserted = await db
     .insert(entities)
@@ -754,6 +756,8 @@ async function runModuleOnEntity(state: RunState, mod: ModuleDef, row: CtxEntity
   let entityNowCorroborated = Boolean(row.depth === 0 || row.data?.corroborated);
   if (out.ok && out.entityPatch) {
     const patch = Object.fromEntries(Object.entries(out.entityPatch).filter(([, v]) => v !== undefined && v !== ""));
+    // bio جاهز عبر الترقيع أيضاً — نفس المرفوض في الابتلاع (غلاف Pinterest/نصوص Roblox…)
+    if (typeof patch.bio === "string" && isBoilerplate(patch.bio)) delete patch.bio;
     const label = typeof patch.label === "string" ? decodeEntities(patch.label) : null;
     delete patch.label;
 

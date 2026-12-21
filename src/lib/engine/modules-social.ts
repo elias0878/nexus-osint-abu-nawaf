@@ -357,6 +357,14 @@ const usernameEnum: ModuleDef = {
       if (h.displayName && looksLikeRealName(h.displayName) && h.displayName.toLowerCase() !== h.handle?.toLowerCase()) {
         cands.push({ type: "name", value: h.displayName.slice(0, 80), relation: `الاسم الظاهر في ${h.platform}`, confidence: isCorr ? 84 : 62, origin: isCorr ? "self" : "handle_match", corroborated: isCorr, data: { platform: h.platform, handle: h.handle, url: h.url } });
       }
+      // نطاق المنصة نفسها (duolingo.com من صفحة ملف Duolingo) ليس أصلاً للهدف — يُرفض في حلقة
+      // الروابط أدناه حتى لا يتفرّع منه بحث يغرّق التحقيق بروابط الشركة (35+ رابط في اختبار 2026-12-21)
+      const profHost = hostOf(h.url)?.replace(/^www\./, "").toLowerCase() ?? "";
+      const sameHostDomain = (c: { type?: string; value?: string } | null | undefined): boolean => {
+        if (!c || c.type !== "domain" || !profHost) return false;
+        const a = String(c.value ?? "").replace(/^www\./, "").toLowerCase();
+        return !!a && (a === profHost || profHost.endsWith(`.${a}`) || a.endsWith(`.${profHost}`));
+      };
       // صفحة الملف نفسها كيان url قابل للقراءة والتعدين (web_content) — تفرّع أعمق من الإصابة المؤكّدة
       // (كيان url صريح — لا نطاق عام: نطاقات المنصات الكبرى تُنتج فروعاً مؤسسية ضجّة)
       if ((isCorr || apiVerified) && h.url && h.type === "account") {
@@ -379,7 +387,7 @@ const usernameEnum: ModuleDef = {
         for (const lk of [...(h.extraLinks ?? []), ...(h.website ? [h.website] : [])]) {
           const full = /^https?:/i.test(lk) ? lk : `https://${lk}`;
           const c = urlToCandidate(full, isCorr ? 90 : 74, "link", `رابط موثّق في ${h.platform}`);
-          if (c) cands.push(c);
+          if (c && !sameHostDomain(c)) cands.push(c);
         }
       }
     }
