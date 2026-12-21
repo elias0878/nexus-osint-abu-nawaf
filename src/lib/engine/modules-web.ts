@@ -3,7 +3,7 @@ import dns from "node:dns/promises";
 import { parsePhoneNumberFromString } from "libphonenumber-js/max";
 import exifr from "exifr";
 import { classifyUrl } from "@/lib/detect";
-import { dedupeCandidates, isoDate, profileUrlFor, stripTags, textCandidates, urlToCandidate } from "./helpers";
+import { dedupeCandidates, isoDate, mineTextCandidates, profileUrlFor, stripTags, textCandidates, urlToCandidate } from "./helpers";
 import { fxUser, enumerateUsername, ghHeaders } from "./modules-social";
 import { fail, ok, type Candidate, type ModuleCtx, type ModuleDef } from "./types";
 import { extractContent } from "./extract";
@@ -334,6 +334,14 @@ const webSearch: ModuleDef = {
         corroborated: false,
         data: { name: pf.name, avatar: pf.avatar, x_user_id: pf.user_id, posts_indexed: pf.posts_indexed, last_post_at: pf.last_at, source: "yahoo_realtime" },
       });
+      // ترقية 2026-12-21: الاسم الظاهر لحساب المفهرس كيان قابل للتشعّب (اسم ← بحث وتحقيقات)
+      if (pf.name && looksLikeRealName(pf.name) && !isGenericName(pf.name, pf.screen_name)) {
+        cands.push({ type: "name", value: pf.name.slice(0, 80), relation: "الاسم الظاهر في حساب X مفهرس (Yahoo Realtime)", confidence: 50, origin: "handle_match", corroborated: false, data: { source: "yahoo_realtime" } });
+      }
+    }
+    // ترقية 2026-12-21: تعدين نصوص منشورات X العامة الواردة من فهرس Realtime (بريد/هاتف/حسابات مذكورة)
+    if (rtPosts.length) {
+      cands.push(...mineTextCandidates(rtPosts.map((p) => p.text).join("\n"), 46, "search", "نص منشورات X العامة للمصطلح", { platformType: "x_account", maxHandles: 8, skipUrls: true }));
     }
 
     // 6) الملخص المقروء + الإحصاءات

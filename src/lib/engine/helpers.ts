@@ -216,6 +216,40 @@ export function mentionCandidates(text: string, platformType: string, conf: numb
   }));
 }
 
+/**
+ * منجم النصوص الموحّد (ترقية 2026-12-21): يُخرج من أي نص مُلتقط
+ * (منشور · تعليق · وصف فيديو · سيرة · رسالة قناة) كل ما يُستطاع التفرّع منه بذكاء:
+ * بريد · هاتف · روابط/نطاقات · محافظ · حسابات @مذكورة — بلا أي طلب شبكة إضافي.
+ * يستخدمه كل وحدات المحتوى/Socoal لتحويل النصوص إلى كيانات تتفرّع تلقائياً.
+ */
+export function mineTextCandidates(
+  text: string,
+  base: number,
+  origin: Origin,
+  relation: string,
+  opts: { platformType?: string; maxHandles?: number; skipUrls?: boolean } = {},
+): Candidate[] {
+  if (!text) return [];
+  const out = textCandidates(text, base, origin, relation);
+  if (opts.skipUrls) {
+    for (let i = out.length - 1; i >= 0; i--) {
+      if (out[i].type === "url" || out[i].type === "domain") out.splice(i, 1);
+    }
+  }
+  if (opts.platformType) {
+    const seen = new Set(out.map((c) => `${c.type}:${String(c.value).toLowerCase()}`));
+    const conf = Math.max(34, base - 16);
+    for (const m of mentionCandidates(text, opts.platformType, conf, `${relation} — حساب مذكور`).slice(0, opts.maxHandles ?? 8)) {
+      const k = `${m.type}:${String(m.value).toLowerCase()}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push(m);
+      }
+    }
+  }
+  return out;
+}
+
 export function dedupeCandidates(list: Candidate[]): Candidate[] {
   const m = new Map<string, Candidate>();
   for (const c of list) {

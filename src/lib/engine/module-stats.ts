@@ -46,6 +46,23 @@ export async function persistEngineBlock(id: string, reason: string): Promise<vo
   }
 }
 
+/** تسجيل نجاح محرك (ترقية 2026-12-21): يعيد ok=true عند أول نتائج حقيقية —
+ *  يمنع قراءة «محجوب» الخاطئة في لوحة الحالة (محركات تعمل لكنها تُعلَّم ok:false للأبد) */
+export async function recordEngineSuccess(id: string): Promise<void> {
+  try {
+    await db
+      .insert(apiStatus)
+      .values({ key: `engine:${id}`, ok: true, message: "", lastTestedAt: new Date() })
+      .onConflictDoUpdate({
+        target: apiStatus.key,
+        set: { ok: true, message: "", lastTestedAt: new Date(), updatedAt: new Date() },
+      });
+    blockCache = null;
+  } catch {
+    /* best-effort */
+  }
+}
+
 /** عدّاد استخدام محرك (يظهر في لوحة المفاتيح/المحركات) */
 export async function recordEngineUse(id: string): Promise<void> {
   try {

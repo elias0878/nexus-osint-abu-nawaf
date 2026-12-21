@@ -11,7 +11,7 @@
 //     القريبة من الذكر — ويؤكّد وجود الهدف في الصفحة حتى لو لم يظهر في مقتطف المحرك.
 import * as cheerio from "cheerio";
 import { classifyUrl } from "@/lib/detect";
-import { loadEngineBlocks, persistEngineBlock, recordEngineUse } from "./module-stats";
+import { loadEngineBlocks, persistEngineBlock, recordEngineSuccess, recordEngineUse } from "./module-stats";
 import { geoHttp } from "./relay";
 import { extractEmails, extractPhones, extractUrls, hostOf, http, isGarbageText, LOGIN_WALL_RE, parsePage, readerFetch } from "./util";
 
@@ -330,6 +330,7 @@ export async function multiSearch(q: string, o: MultiSearchOpts): Promise<{ hits
       void recordEngineUse(id);
       try {
         const r = (await fn()).filter((h) => h.url && !isGarbageText(`${h.title} ${h.snippet}`));
+        if (r.length) void recordEngineSuccess(id); // نتائج حقيقية = المحرك يعمل (يسجّل ok=true في api_status)
         hits.push(...r);
         stats.push({ engine: id, label: ENGINE_LABELS[id], status: r.length ? "ok" : "empty", total: r.length, ms: Date.now() - t0 });
       } catch (e) {

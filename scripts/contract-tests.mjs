@@ -27,7 +27,8 @@ const probes = [
   {
     id: "snapchat_status",
     run: async () => {
-      const r = await fetch("https://www.snapchat.com/add/snapchat", { redirect: "manual", signal: AbortSignal.timeout(12000) });
+      // ترقية 2026-12-21: نتبع التحويلات (snapchat يُعيد 308 بين المسارات) — الفحص يبحث فعلاً عن الحجب/التغيّر
+      const r = await fetch("https://www.snapchat.com/add/snapchat", { redirect: "follow", signal: AbortSignal.timeout(12000) });
       if (r.status === 200 || r.status === 404) return `فحص الحالة سليم (HTTP ${r.status})`;
       throw new Error(`المنصة تحجب/تغيّر (HTTP ${r.status})`);
     },

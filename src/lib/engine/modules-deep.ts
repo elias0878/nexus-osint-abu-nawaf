@@ -4,6 +4,7 @@ import {
   corroborateAgainstAnchor,
   dedupeCandidates,
   isoDate,
+  mineTextCandidates,
   textCandidates,
   urlToCandidate,
   markSuggested,
@@ -521,6 +522,8 @@ const telegramOsint: ModuleDef = {
           const c = urlToCandidate(lk, 46, "engage", "رابط مشارَك في منشور تيليجرام");
           if (c) cands.push({ ...c, corroborated: false, terminal: c.type === "domain" });
         }
+        // ترقية 2026-12-21: تعدين نص الرسائل (بريد/هاتف/حسابات مذكورة في القناة)
+        cands.push(...mineTextCandidates(messages.map((m) => m.text).join("\n"), 54, "engage", "نص منشورات تيليجرام", { platformType: "telegram_account", maxHandles: 8, skipUrls: true }));
       }
       if (ctx.opts.scope.collect.friends) {
         for (const [fh, count] of [...forwardedHandles.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8)) {
@@ -631,7 +634,7 @@ const youtubeOsint: ModuleDef = {
       trusted: true,
       maxBytes: 400_000,
     }).catch(() => null);
-    const videos: { id: string; title: string; published: string; views?: number; url: string; thumb?: string }[] = [];
+    const videos: { id: string; title: string; published: string; views?: number; url: string; thumb?: string; desc?: string }[] = [];
     let channelCreated: string | null = null;
     if (rss?.ok) {
       const $x = cheerio.load(rss.text, { xmlMode: true });
@@ -641,6 +644,8 @@ const youtubeOsint: ModuleDef = {
         const vt = $x(el).find("title").first().text();
         const pub = $x(el).find("published").first().text();
         const views = Number($x(el).find("media\\:statistics, statistics").attr("views") || 0) || undefined;
+        // ترقية 2026-12-21: وصف الفيديو من RSS (media:description) — نص حقيقي يُتعَدَّن للتشعّب
+        const vd = $x(el).find("media\\:description, description").first().text().trim();
         videos.push({
           id: vid,
           title: vt,
@@ -648,6 +653,7 @@ const youtubeOsint: ModuleDef = {
           views,
           url: `https://www.youtube.com/watch?v=${vid}`,
           thumb: vid ? `https://i.ytimg.com/vi/${vid}/hqdefault.jpg` : undefined,
+          desc: vd ? vd.slice(0, 600) : undefined,
         });
       });
     }
@@ -681,6 +687,8 @@ const youtubeOsint: ModuleDef = {
         if (c) cands.push(markSuggested(c));
       }
       cands.push(...textCandidates(description, 82, "link", "وصف قناة YouTube"));
+      // ترقية 2026-12-21: تعدين أوصاف الفيديوهات (بريد/هاتف/حسابات/روابط داخل المنشورات)
+      cands.push(...mineTextCandidates(videos.map((x) => x.desc ?? "").filter(Boolean).join("\n"), 56, "engage", "وصف فيديوهات YouTube", { platformType: "youtube_channel", maxHandles: 6, skipUrls: true }));
     }
 
     return ok(
@@ -832,6 +840,8 @@ const blueskyOsint: ModuleDef = {
         const c = urlToCandidate(lk, 64, "link", "رابط منشور في Bluesky");
         if (c && c.type !== "domain") cands.push(markSuggested(c));
       }
+      // ترقية 2026-12-21: تعدين نص منشورات Bluesky المجلوبة (بريد/هاتف/حسابات مذكورة)
+      cands.push(...mineTextCandidates(posts.map((x) => x.text).join("\n"), 56, "engage", "نص منشورات Bluesky", { platformType: "bluesky_account", maxHandles: 8, skipUrls: true }));
     }
 
     return ok(
