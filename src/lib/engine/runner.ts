@@ -11,7 +11,7 @@ import { after } from "next/server";
 import { randomUUID } from "node:crypto";
 import type { AnchorProfile, Candidate, CtxEntity, ModuleCtx, ModuleDef, ModuleOutput, Origin } from "./types";
 import { bumpKeyUse } from "./key-usage";
-import { fetchAvatarDhash, getKeys, handleEntropy, hostOf, looksLikeRealName } from "./util";
+import { fetchAvatarDhash, getKeys, handleEntropy, hostOf, isGenericName, looksLikeRealName } from "./util";
 import { recordModuleStat, setToolsCooldown, toolsCoolingDown } from "./module-stats";
 
 type Opts = InvOptions & { scope: Scope };
@@ -409,6 +409,19 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
   if (cand.type === "location" && /^(null|undefined|n\/a|-|none|earth|worldwide|global|internet)$/i.test(raw)) return "dropped";
   // فلتر الضجيج المركزي: أصول واجهات المنصات/جدران الدخول/روابط الفحص — لا تدخل البيانات أبداً
   if (!manual && isNoiseValue(cand.type, raw)) {
+    state.noiseDropped = (state.noiseDropped ?? 0) + 1;
+    return "dropped";
+  }
+  // علامة تجارية/منصة ككيان تلقائي = ضجيج تسرّب (تذييلات صفحات المنصات: facebook.com/roblox…) — البذرة اليدوية تبقى مسموحة
+  {
+    const htest = raw.replace(/^https?:\/\/[^/]+\//, "").replace(/^.*[/@]/, "").replace(/[/?#].*$/, "");
+    if (!manual && (ACCOUNT_TYPES.has(cand.type) || cand.type === "username") && htest && isGenericName(htest)) {
+      state.noiseDropped = (state.noiseDropped ?? 0) + 1;
+      return "dropped";
+    }
+  }
+  // بريد مؤسسي عام (info@/support@…) لا يمثل هوية — يبقى في النتائج لا في الشجرة
+  if (!manual && cand.type === "email" && /^(info|admin|support|security|contact|noreply|no-reply|hello|help|press|media|sales|billing|office|abuse|postmaster)$/i.test(raw.split("@")[0])) {
     state.noiseDropped = (state.noiseDropped ?? 0) + 1;
     return "dropped";
   }
