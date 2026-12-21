@@ -1108,6 +1108,15 @@ const tiktokMod: ModuleDef = {
       if (u.nickname && !isGenericName(u.nickname, h) && looksLikeRealName(u.nickname)) {
         cands.push({ type: "name", value: u.nickname, relation: "الاسم الظاهر في TikTok", confidence: gate.corroborated ? 86 : 64, origin: "self", corroborated: gate.corroborated });
       }
+      // الاسم الظاهر غير البشري (زخرفي/علامات) = بصمة بحثية فريدة: كيان keyword يُبحث عنه للعثور
+      // على تعليقات المنشئ ومشاركاته وشبكات الأسماء الزخرفية خارج حسابه (2026-12-21)
+      if (u.nickname && !isGenericName(u.nickname, h) && [...u.nickname].length >= 3 && /[\p{L}\p{N}]/u.test(u.nickname) && !looksLikeRealName(u.nickname)) {
+        cands.push({ type: "keyword", value: u.nickname.slice(0, 80), relation: "الاسم الظاهر (بصمة بحثية فريدة)", confidence: 58, origin: "self", data: { kind: "display_name", handle: h } });
+      }
+      // منطقة الحساب المعلنة (region) — موقع تقريبي يحدّده المستخدم في ملفه
+      if (typeof u.region === "string" && /^[A-Za-z]{2,3}$/.test(u.region)) {
+        cands.push({ type: "location", value: u.region, label: `منطقة ${u.region}`, relation: "منطقة الحساب المعلنة في TikTok", confidence: 52, origin: "self", data: { region: u.region, handle: h } });
+      }
       if (u.avatarLarger) {
         cands.push({ type: "image", value: u.avatarLarger, label: `صورة TikTok @${h}`, relation: "صورة الحساب", confidence: 88, origin: "self", corroborated: gate.corroborated, data: { kind: "avatar", dhash: gate.patch.avatarDhash } });
       }
