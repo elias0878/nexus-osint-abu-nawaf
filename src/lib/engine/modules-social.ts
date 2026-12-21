@@ -355,10 +355,19 @@ const usernameEnum: ModuleDef = {
       if (h.displayName && looksLikeRealName(h.displayName) && h.displayName.toLowerCase() !== h.handle?.toLowerCase()) {
         cands.push({ type: "name", value: h.displayName.slice(0, 80), relation: `الاسم الظاهر في ${h.platform}`, confidence: isCorr ? 84 : 62, origin: isCorr ? "self" : "handle_match", corroborated: isCorr, data: { platform: h.platform, handle: h.handle, url: h.url } });
       }
-      // صفحة الملف نفسها كيان قابل للقراءة والتعدين (web_content) — تفرّع أعمق من الإصابة المؤكّدة
+      // صفحة الملف نفسها كيان url قابل للقراءة والتعدين (web_content) — تفرّع أعمق من الإصابة المؤكّدة
+      // (كيان url صريح — لا نطاق عام: نطاقات المنصات الكبرى تُنتج فروعاً مؤسسية ضجّة)
       if ((isCorr || apiVerified) && h.url && h.type === "account") {
-        const pc = urlToCandidate(h.url, isCorr ? 88 : 74, isCorr ? "self" : "handle_match", `صفحة ملف ${h.platform} (وجود مؤكد)`);
-        if (pc) cands.push({ ...pc, data: { ...(pc.data ?? {}), platform: h.platform, category: h.category, existence_checked: true, kind: "profile_page", source_hit: h.url } });
+        cands.push({
+          type: "url",
+          value: h.url,
+          label: `صفحة ملف ${h.platform}`,
+          relation: `صفحة ملف ${h.platform} (وجود مؤكد)`,
+          confidence: isCorr ? 88 : 74,
+          origin: isCorr ? "self" : "handle_match",
+          corroborated: isCorr,
+          data: { platform: h.platform, category: h.category, existence_checked: true, kind: "profile_page", source_hit: h.url },
+        });
       }
       // إن كان الحساب مؤكّداً من لحظة المسح (مثلاً عبر براهين Keybase أو روابط HuggingFace/Dev.to/Linktree)، نُشعّب روابطه وبريده فوراً!
       if (isCorr || entropy >= 78) {
