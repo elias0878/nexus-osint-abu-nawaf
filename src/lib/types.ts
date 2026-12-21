@@ -112,7 +112,9 @@ export const DEFAULT_COLLECT: CollectFlags = {
 };
 
 export const DEFAULT_SCOPE: Scope = {
-  focus: "strict",
+  // الافتراضي «متوازن» (2026-12-21): يجمع بين استخراج أوسع (أصل engage/archive) وضوابط الضجيج —
+  // الوضع الصارم كان يُسقط معلّقين/مشاركات/إصابات موثّقة تحت العتبة 62 فتبدو الشجرة فقيرة
+  focus: "balanced",
   minRelevance: FOCUS_THRESHOLDS.strict,
   quotas: DEFAULT_QUOTAS,
   collect: DEFAULT_COLLECT,

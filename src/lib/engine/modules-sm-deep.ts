@@ -831,6 +831,67 @@ async function ttComments(id: string, signal: AbortSignal, count = 50) {
   }
 }
 
+/** مرآة tikwm (واجهة عامة بلا توقيع): ملف المستخدم + منشوراته — مصدر بديل حين يُمسح الحساب أو يُحجب */
+async function tikwmUser(handle: string, signal: AbortSignal): Promise<{ user: J; stats: J; videos: J[] }> {
+  const hdrs = { accept: "application/json", "user-agent": CHROME_UA };
+  const parse = (r: { text: string } | null): J => {
+    if (!r?.text || !r.text.trim().startsWith("{")) return {};
+    try {
+      return o(JSON.parse(r.text));
+    } catch {
+      return {};
+    }
+  };
+  const [info, posts] = await Promise.all([
+    http(`https://www.tikwm.com/api/user/info?unique_id=${encodeURIComponent(handle)}`, { timeout: 12000, signal, trusted: true, headers: hdrs }).catch(() => null),
+    http(`https://www.tikwm.com/api/user/posts?unique_id=${encodeURIComponent(handle)}&count=30&cursor=0`, { timeout: 15000, signal, trusted: true, headers: hdrs }).catch(() => null),
+  ]);
+  const dInfo = o(parse(info).data);
+  const dPosts = o(parse(posts).data);
+  return { user: o(dInfo.user), stats: o(dInfo.stats), videos: a(dPosts.videos) };
+}
+
+/** مرآة Urlebird: تحفظ فيديوهات TikTok (حتى المحذوفة أحياناً) مع أوصافها — ذهب للحسابات المسحوبة */
+async function urlebirdVideos(handle: string, signal: AbortSignal): Promise<{ videos: { id: string; desc: string }[]; found: number }> {
+  const r = await http(`https://urlebird.com/user/${encodeURIComponent(handle)}/`, {
+    timeout: 15000,
+    signal,
+    maxBytes: 3_000_000,
+    headers: { "user-agent": CHROME_UA, accept: "text/html" },
+  }).catch(() => null);
+  if (!r?.ok || r.text.length < 500) return { videos: [], found: 0 };
+  const out = new Map<string, string>();
+  for (const m of r.text.matchAll(/href="[^"]*\/video\/(\d{15,22})[^"]*"[^>]*>([\s\S]{0,400}?)<\/a>/g)) {
+    const desc = m[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 300);
+    if (!out.has(m[1])) out.set(m[1], desc);
+  }
+  for (const m of r.text.matchAll(/\/video\/(\d{15,22})/g)) if (!out.has(m[1])) out.set(m[1], "");
+  return { videos: [...out.entries()].slice(0, 40).map(([id, desc]) => ({ id, desc })), found: out.size };
+}
+
+/** أرشيف arquivo.pt (CDX) — طبقة أرشيفية ثانية حين يكون Wayback مشغولاً */
+async function arquivoCdx(pattern: string, signal: AbortSignal): Promise<{ original: string; timestamp: string; status: string }[]> {
+  const r = await http(`https://arquivo.pt/wayback/cdx?url=${encodeURIComponent(pattern)}&output=json&limit=80`, {
+    timeout: 15000,
+    signal,
+    trusted: true,
+    maxBytes: 1_500_000,
+    headers: { accept: "application/json", "user-agent": CHROME_UA },
+  }).catch(() => null);
+  if (!r?.ok || !r.text.trim().startsWith("[")) return [];
+  try {
+    const rows = JSON.parse(r.text) as unknown[];
+    return rows
+      .map((row) => {
+        const c = Array.isArray(row) ? (row as unknown[]) : [];
+        return { original: s(c[2]), timestamp: s(c[1]), status: s(c[4]) };
+      })
+      .filter((x) => x.original.includes("/video/") && /^\d{8,14}/.test(x.timestamp));
+  } catch {
+    return [];
+  }
+}
+
 const tiktokDeep: ModuleDef = {
   id: "tiktok_deep",
   name: "محلل TikTok العميق (دولة النشر، الموقع، التفاعل، التعليقات، المحذوف)",
@@ -879,6 +940,38 @@ const tiktokDeep: ModuleDef = {
         }
       }
     }
+    // 1.5) مصادر مرآة حين يُمسح الحساب أو تُحجب واجهاته (لا/قليل فيديوهات): tikwm + Urlebird + arquivo.pt
+    // — Urlebird تحديداً تحتفظ بفيديوهات حُذفت من TikTok نفسه، وتُغلق فجوة «لا مصدر للمحتوى المحذوف إلا الأرشيف»
+    if (embedVideos.length + arch.length < 3) {
+      const [tw, ur, ar] = await Promise.all([
+        tikwmUser(handle, AbortSignal.any([ctx.signal, AbortSignal.timeout(18_000)])).catch(() => null),
+        urlebirdVideos(handle, AbortSignal.any([ctx.signal, AbortSignal.timeout(18_000)])).catch(() => ({ videos: [], found: 0 })),
+        arquivoCdx(`tiktok.com/@${handle}/video/*`, AbortSignal.any([ctx.signal, AbortSignal.timeout(18_000)])).catch(() => []),
+      ]);
+      if (tw) {
+        for (const v of tw.videos) {
+          const id = s(v.video_id ?? v.id);
+          if (!id) continue;
+          embedVideos.push({
+            id,
+            desc: s(v.title, 2000),
+            createTime: n(v.create_time),
+            playCount: n(v.play_count),
+            diggCount: n(v.digg_count),
+            commentCount: n(v.comment_count),
+            shareCount: n(v.share_count),
+            coverUrl: s(v.cover) || undefined,
+            fromTikwm: true,
+          });
+        }
+        if (!Object.keys(embedUser).length && Object.keys(tw.user).length) embedUser = { ...tw.user, ...tw.stats };
+      }
+      for (const v of ur.videos) {
+        if (!embedVideos.some((x) => s(x.id) === v.id)) embedVideos.push({ id: v.id, desc: v.desc, fromUrleird: true });
+      }
+      for (const r of ar) arch.push({ mime: "", digest: "", ...r });
+    }
+
     const archived = new Map<string, { ts: string; original: string }>();
     for (const r of arch) {
       const id = r.original.match(/\/video\/(\d{15,22})/)?.[1];
@@ -1023,8 +1116,19 @@ const tiktokDeep: ModuleDef = {
     if (commenters.length) insights.push(`أكثر المعلّقين: ${commenters.slice(0, 5).map(([u, c]) => `@${u} (${c})`).join("، ")}.`);
     if (commenterRegions.length) insights.push(`مناطق المعلّقين: ${commenterRegions.slice(0, 5).map(([r, c]) => `${countryAr(r)} (${c})`).join("، ")}.`);
 
-    // 5) المرشّحون
+    // 5) المرشّحون — الفيديوهات كيانات تتفرّع، والمعلّقون/المشار إليهم بثقة تعبر العتبة (لم يكونوا يعبرونها إطلاقاً)
     const cands: Candidate[] = [];
+    // كل فيديو (حي/مؤرشف) كيان url قابل للقراءة والتعمين — هذا هو تفرّع «النتائج» المطلوب
+    for (const v of videos.filter((x) => !x.deleted).slice(0, 12))
+      cands.push({
+        type: "url",
+        value: `https://www.tiktok.com/@${handle}/video/${v.id}`,
+        label: `فيديو TikTok — ${v.desc.slice(0, 60) || v.id}`,
+        relation: `فيديو ${v.at ? `(${v.at.slice(0, 10)}) ` : ""}${v.views != null ? `${v.views.toLocaleString("en")} مشاهدة` : ""}`.trim(),
+        confidence: 66,
+        origin: "self",
+        data: { kind: "tiktok_video", video_id: v.id, desc: v.desc.slice(0, 300), at: v.at, views: v.views, likes: v.likes, comments: v.comments, snapshot: v.snapshot, source: v.source },
+      });
     const vc = videos.filter((v) => v.country).length;
     for (const [cc, cnt] of countries.slice(0, 3)) {
       const share = cnt / Math.max(1, vc);
@@ -1033,8 +1137,8 @@ const tiktokDeep: ModuleDef = {
     for (const v of videos.filter((x) => x.poi).slice(0, 8))
       cands.push({ type: "location", value: safeStr([v.poi!.name, v.poi!.city, v.poi!.country].filter(Boolean).join("، "), 120), relation: "موقع موسوم في فيديو TikTok (POI)", confidence: 70, origin: "self", data: { poi: v.poi, video: v.id } });
     for (const v of videos) if (v.desc) cands.push(...textCandidates(v.desc, 62, "self", "وصف فيديو TikTok"));
-    for (const [m, c] of ments.slice(0, 12)) cands.push({ type: "tiktok_account", value: m, relation: `مُشار إليه في ${c} فيديو`, confidence: Math.min(60, 48 + c * 3), origin: "engage", terminal: true });
-    for (const [u, c] of commenters.filter(([, c]) => c >= 2).slice(0, 10)) cands.push({ type: "tiktok_account", value: u, relation: `معلّق متكرر (${c} تعليق)`, confidence: Math.min(54, 42 + c * 3), origin: "engage", terminal: true });
+    for (const [m, c] of ments.slice(0, 12)) cands.push({ type: "tiktok_account", value: m, relation: `مُشار إليه في ${c} فيديو`, confidence: Math.min(68, 50 + c * 4), origin: "engage", terminal: true });
+    for (const [u, c] of commenters.filter(([, c]) => c >= 2).slice(0, 10)) cands.push({ type: "tiktok_account", value: u, relation: `معلّق متكرر (${c} تعليق)`, confidence: Math.min(72, 50 + c * 4), origin: "engage", terminal: true });
     for (const v of deletedVids.slice(0, 8)) if (v.snapshot) cands.push({ type: "url", value: v.snapshot, label: "فيديو TikTok محذوف (مستعاد)", relation: "فيديو محذوف محفوظ في الأرشيف", confidence: 62, origin: "archive", terminal: true, data: { video_id: v.id, desc: v.desc.slice(0, 300) } });
 
     return ok(
