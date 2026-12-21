@@ -859,7 +859,7 @@ const BRANDS =
   /^(snapchat|linktree|linktr\.?ee|beacons|bento|keybase|keybase\.io|telegram|instagram|facebook|tiktok|twitter|x|github|gitlab|codeberg|huggingface|hugging face|reddit|youtube|pinterest|twitch|medium|flickr|steam|steam community|substack|mastodon|dev community|dev\.to|hacker news|lichess|chess\.com|roblox|wattpad|giphy|launchpad|myanimelist|hackerrank|namemc|soundcloud|bandcamp|disqus|about\.me|gravatar|vimeo|behance|dribbble|deviantart|patreon|ko-fi|orcid|wikipedia|wikidata|stackoverflow|stack overflow|npmjs|npm|pypi|crates\.io|login|log in|sign up|sign in|register|just a moment|attention required|access denied|forbidden|page not found|not found|error|404|home|profile|user|account|unknown|anonymous|null|undefined|overview|repositories|contact|contact us|about|about us|welcome|official|example|example domain)$/i;
 
 const BOILERPLATE =
-  /make your link do more|is now on keybase|sign up (to|for)|log ?in to|create an account|join .* today|you can contact .* right away|view .* profile on|download the app|enable javascript|just a moment|checking your browser|attention required|cloudflare|access denied|page not found|doesn.t exist|does not exist|couldn.t find this account|specified profile could not be found|sorry, nobody on reddit|unless you.ve got a time machine|<!doctype|<html|listen to .* on soundcloud|see photos and videos from|final url:|accounts\/login|see everyday moments|authwall|log into facebook|is_from_rle/i;
+  /make your link do more|is now on keybase|sign up (to|for)|log ?in to|create an account|join .* today|you can contact .* right away|view .* profile on|download the app|enable javascript|just a moment|checking your browser|attention required|cloudflare|access denied|page not found|doesn.t exist|does not exist|couldn.t find this account|specified profile could not be found|sorry, nobody on reddit|unless you.ve got a time machine|<!doctype|<html|listen to .* on soundcloud|see photos and videos from|final url:|accounts\/login|see everyday moments|authwall|log into facebook|is_from_rle|is one of the millions|join .* on roblox|explore the endless possibilities|learn languages by playing|scientifically proven to work/i;
 
 /* ---------- فحص صلة نتيجة البحث (مشترك بين web_search وddg_search وBrave) ---------- */
 /** نص ثنائي/تالف (مقتطفات ملفات PDF/XLSX تفهرسها المحركات) */
@@ -918,12 +918,36 @@ export function hitRelevance(h: { title?: string; snippet?: string; url?: string
       const sib = new Set(low.match(new RegExp(`(?<![\\p{L}\\p{N}])${pref}[\\p{L}\\p{N}](?![\\p{L}\\p{N}])`, "gu")) ?? []);
       if (sib.size >= 4) return { ok: false, reason: "قائمة توليد أسماء/نطاقات" };
     }
-    const inPath = url
-      .toLowerCase()
-      .split(/[/?=&#]+/)
-      .some((seg) => seg.replace(/^@/, "") === t);
-    const tagged = new RegExp(`[@/]${escRe(t)}(?![\\p{L}\\p{N}])`, "iu").test(low);
-    if (!inPath && !tagged && !SOCIAL_CTX.test(blob)) return { ok: false, reason: "ذكر عرضي بلا سياق حساب" };
+    // 1) بنية الرابط نفسها تثبت هوية الحساب: ملصق نطاق مطابق (=الهدف) أو مقطع مسار/استعلام
+    //    مطابق تماماً أو وسم @/user — لا يكفي وقوع المصطلح داخل رابط مُرمَّز (activity-…-85QL، v=85QL-Fnch2w، رمز EBSCO).
+    let structural = false;
+    try {
+      const u = new URL(url);
+      const host = u.hostname.toLowerCase().replace(/^www\./, "");
+      structural = host.split(".").some((lab) => lab === t);
+      if (!structural) {
+        structural = `${u.pathname}${u.search}`
+          .split(/[/?=&#]+/)
+          .some((seg) => seg.replace(/^@/, "").toLowerCase() === t);
+      }
+      if (!structural) structural = new RegExp(`[@/]${escRe(t)}(?![\\p{L}\\p{N}])`, "iu").test(u.href.toLowerCase());
+    } catch {
+      /* رابط فارغ/غير صالح — نكمل بالنص */
+    }
+    if (structural) return { ok: true };
+    // 2) ذكر الهدف في النص (عنوان/مقتطف) مع سياق حساب قريب منه (±160 حرف): كلمة اجتماعية
+    //    عامة في مقطع بعيد أو داخل الرابط لا تُثبت صلة النتيجة بالهدف.
+    const textLo = `${h.title ?? ""} ${h.snippet ?? ""}`.toLowerCase();
+    const re = new RegExp(escRe(t), "giu");
+    for (let m = re.exec(textLo); m; m = re.exec(textLo)) {
+      const before = m.index > 0 ? textLo[m.index - 1] : " ";
+      const after = textLo[m.index + t.length] ?? " ";
+      if (/[\p{L}\p{N}]/u.test(before) || /[\p{L}\p{N}]/u.test(after)) continue;
+      const w0 = Math.max(0, m.index - 160);
+      const w1 = Math.min(textLo.length, m.index + t.length + 160);
+      if (SOCIAL_CTX.test(textLo.slice(w0, w1))) return { ok: true };
+    }
+    return { ok: false, reason: "ذكر عرضي بلا سياق حساب قريب" };
   }
   return { ok: true };
 }

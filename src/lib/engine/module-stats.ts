@@ -80,6 +80,33 @@ export async function recordEngineUse(id: string): Promise<void> {
 
 /* ------------------------- إحصاءات الوحدات ------------------------- */
 
+/** الجدول قد يغيب في مساحة قاعدة بيانات جديدة (nexus_alpha) — إنشاء تلقائي عند أول تسجيل:
+ *  يعالج صامتاً «relation module_stats does not exist» دون أي تدخل يدوي. */
+let statsTableEnsured = false;
+async function ensureModuleStatsTable(): Promise<void> {
+  if (statsTableEnsured) return;
+  try {
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS module_stats (
+        module text PRIMARY KEY,
+        runs integer NOT NULL DEFAULT 0,
+        ok integer NOT NULL DEFAULT 0,
+        err integer NOT NULL DEFAULT 0,
+        empty integer NOT NULL DEFAULT 0,
+        total_ms bigint NOT NULL DEFAULT 0,
+        max_ms integer NOT NULL DEFAULT 0,
+        total_cands integer NOT NULL DEFAULT 0,
+        recent_ms jsonb NOT NULL DEFAULT '[]'::jsonb,
+        last_run_at timestamptz,
+        updated_at timestamptz NOT NULL DEFAULT now()
+      )
+    `);
+    statsTableEnsured = true;
+  } catch {
+    /* اتصال/صلاحيات — نُعيد المحاولة في الاستدعاء القادم */
+  }
+}
+
 export interface ModuleStatIn {
   ok: boolean;
   err: boolean;
@@ -90,6 +117,7 @@ export interface ModuleStatIn {
 
 /** upsert إحصاء وحدة واحدة — تشغيل/نجاح/خطأ/فارغ/زمن/مرشحين + آخر 50 زمناً (للـ p95) */
 export async function recordModuleStat(mod: string, r: ModuleStatIn): Promise<void> {
+  await ensureModuleStatsTable();
   try {
     const recent = JSON.stringify([Math.round(r.ms)]);
     const ok = r.ok ? 1 : 0;

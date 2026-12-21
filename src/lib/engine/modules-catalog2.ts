@@ -360,7 +360,9 @@ async function pHash(bytes: Uint8Array): Promise<string | null> {
     const med = [...vals.slice(1)].sort((a, b) => a - b)[31];
     let bits = BigInt(0);
     for (const v of vals) bits = (bits << BigInt(1)) | (v > med ? BigInt(1) : BigInt(0));
-    return bits.toString(16).padStart(16, "0");
+    const out = bits.toString(16).padStart(16, "0");
+    // بصمة صفراً (صورة مصمتة/تباين معدوم) ليست بصمة — تخزينها يُطابق كل الصور صفراً ببعضها
+    return /^0+$/.test(out) ? null : out;
   } catch {
     return null;
   }
@@ -471,7 +473,7 @@ const imageForensics: ModuleDef = {
         md5: crypto.createHash("md5").update(b).digest("hex"),
         format: fp?.format,
         dimensions: fp ? `${fp.width}×${fp.height}` : null,
-        hashes: { phash: ph, dhash: fp?.dhash, ahash: fp?.ahash, uniform_image: fp?.uniform },
+        hashes: { phash: ph, dhash: fp && !fp.uniform && !/^0+$/.test(fp.dhash) ? fp.dhash : undefined, ahash: fp && !fp.uniform && !/^0+$/.test(fp.ahash) ? fp.ahash : undefined, uniform_image: fp?.uniform },
         camera,
         timestamps: times,
         gps,
@@ -492,7 +494,7 @@ const imageForensics: ModuleDef = {
         },
       },
       [],
-      { engine: "exifr-full+phash+ela+eoi", entityPatch: { phash: ph ?? undefined, dhash: fp?.dhash, sha256: crypto.createHash("sha256").update(b).digest("hex") } },
+      { engine: "exifr-full+phash+ela+eoi", entityPatch: { phash: ph ?? undefined, dhash: fp && !fp.uniform && !/^0+$/.test(fp.dhash) ? fp.dhash : undefined, sha256: crypto.createHash("sha256").update(b).digest("hex") } },
     );
   },
 };

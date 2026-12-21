@@ -318,7 +318,18 @@ const webSearch: ModuleDef = {
         for (const e of extractEmails(h.snippet)) {
           if (e !== value.toLowerCase() && (e.includes(primaryTerm) || type === "email" || type === "name")) cands.push({ type: "email", value: e, relation: "بريد مقترن بالهدف في مقتطف بحث", confidence: 56, origin: "search" });
         }
-        for (const p of extractPhones(h.snippet)) cands.push({ type: "phone", value: p, relation: "هاتف مقترن بالهدف في مقتطف بحث", confidence: 50, origin: "search" });
+        // الهاتف من المقتطف يُقبل فقط إذا وقع قريباً من المصطلح نفسه (±140 حرف) —
+        // رقم ظهر في مقطع بعيد عن الهدف (مثل ‎+967… في صفحة عشوائية) ليس بيانات الهدف.
+        {
+          const snip = h.snippet ?? "";
+          const ti = snip.toLowerCase().indexOf(primaryTerm);
+          if (ti >= 0) {
+            for (const p of extractPhones(snip)) {
+              const pi = snip.indexOf(p);
+              if (pi >= 0 && Math.abs(pi - ti) <= 140) cands.push({ type: "phone", value: p, relation: "هاتف مقترن بالهدف في مقتطف بحث", confidence: 50, origin: "search" });
+            }
+          }
+        }
       }
       const pg = h.page;
       if (h.relevant && pg?.ok && pg.term_found) {

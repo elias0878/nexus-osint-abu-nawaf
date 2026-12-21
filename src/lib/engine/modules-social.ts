@@ -343,7 +343,9 @@ const usernameEnum: ModuleDef = {
           existence_checked: isCorr || apiVerified,
           corroboration_reasons: h.corroborationReasons,
           displayName: h.displayName,
-          bio: h.bio,
+          // نصوص منصات جاهزة تُحقن فيها كلمة الهدف («Join 85ql on Roblox…» / «Learn languages by playing…»)
+          // ليست وصفاً للحساب — تُرفض حتى لا تُعرض كبيانات الهدف.
+          bio: h.bio && !isBoilerplate(h.bio) ? h.bio : undefined,
           avatar: h.avatar,
           location: h.location,
           followers: h.followers,
@@ -391,7 +393,7 @@ const usernameEnum: ModuleDef = {
         platforms_total: res.total,
         found: res.hits.length,
         corroborated_count: res.hits.filter((x) => x.corroborated).length,
-        hits: res.hits,
+        hits: res.hits.map((x) => ({ ...x, bio: x.bio && !isBoilerplate(x.bio) ? x.bio : undefined })),
         skipped_unreliable: res.skipped,
         errors: res.errors.slice(0, 20),
       },

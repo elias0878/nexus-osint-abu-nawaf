@@ -27,3 +27,4 @@ project.zip
 vendor/
 .vercel
 .env*
+!.env.example
