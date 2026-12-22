@@ -10,10 +10,11 @@
 //     العنوان والوصف والكاتب والتاريخ والصورة، مقاطع السياق حول كل ذكر للهدف، البريد/الهواتف/الحسابات
 //     القريبة من الذكر — ويؤكّد وجود الهدف في الصفحة حتى لو لم يظهر في مقتطف المحرك.
 import * as cheerio from "cheerio";
+import { parsePhoneNumberFromString } from "libphonenumber-js";
 import { classifyUrl } from "@/lib/detect";
 import { loadEngineBlocks, persistEngineBlock, recordEngineSuccess, recordEngineUse } from "./module-stats";
 import { geoHttp } from "./relay";
-import { extractEmails, extractPhones, extractUrls, hostOf, http, isGarbageText, LOGIN_WALL_RE, parsePage, readerFetch } from "./util";
+import { extractEmails, extractPhones, extractUrls, hostOf, http, isGarbageText, LOGIN_WALL_RE, normAr, parsePage, readerFetch, toAsciiDigits } from "./util";
 
 export interface SearchHit {
   title: string;
@@ -63,6 +64,17 @@ function trip(id: EngineId, reason: string, minutes = 10) {
   breaker.set(id, { until: Date.now() + minutes * 60_000, reason });
   void persistEngineBlock(id, reason);
 }
+export async function isEngineBlocked(id: EngineId): Promise<boolean> {
+  try {
+    await guard(id);
+    return false;
+  } catch {
+    return true;
+  }
+}
+export function tripEngine(id: EngineId, reason: string, minutes = 10) {
+  trip(id, reason, minutes);
+}
 function checkStatus(id: EngineId, status: number, body = "") {
   if (status === 429 || status === 403 || status === 202 || /captcha|unusual traffic|are you a robot|anomaly/i.test(body.slice(0, 4000))) {
     trip(id, status === 200 ? "تحدٍّ آلي" : `HTTP ${status}`);
@@ -110,7 +122,7 @@ export async function seznamSearch(q: string, pages: number, signal: AbortSignal
   const out: SearchHit[] = [];
   for (let p = 0; p < Math.max(1, Math.min(pages, 2)); p++) {
     const r = await http(`https://search.seznam.cz/?q=${encodeURIComponent(q)}${p ? `&from=${p * 10}` : ""}`, { timeout: 14000, signal, trusted: true, headers: HTML_HEADERS, maxBytes: 2_000_000 });
-    checkStatus("seznam", r.status);
+    checkStatus("seznam", r.status, r.text);
     const $ = cheerio.load(r.text);
     let n = 0;
     $('a[data-e-a="heading"]').each((_, el) => {
@@ -171,7 +183,7 @@ function genericSerp($: cheerio.CheerioAPI, engineHost: RegExp, engine: string):
 export async function naverSearch(q: string, signal: AbortSignal): Promise<SearchHit[]> {
   await guard("naver");
   const r = await http(`https://search.naver.com/search.naver?query=${encodeURIComponent(q)}`, { timeout: 14000, signal, trusted: true, headers: HTML_HEADERS, maxBytes: 3_000_000 });
-  checkStatus("naver", r.status);
+  checkStatus("naver", r.status, r.text);
   return genericSerp(cheerio.load(r.text), /(^|\.)(naver\.com|naver\.net|pstatic\.net|navercorp\.com|nid\.naver\.com)$/i, "naver").slice(0, 40);
 }
 
@@ -196,11 +208,11 @@ let braveNext = 0;
 export async function braveSearch2(q: string, signal: AbortSignal): Promise<SearchHit[]> {
   await guard("brave");
   const wait = braveNext - Date.now();
-  braveNext = Math.max(Date.now(), braveNext) + 2500;
   if (wait > 15000) throw new Error("طابور Brave مزدحم — تخطٍّ");
+  braveNext = Math.max(Date.now(), braveNext) + 2500;
   if (wait > 0) await new Promise((res) => setTimeout(res, wait));
   const r = await http(`https://search.brave.com/search?q=${encodeURIComponent(q)}&source=web`, { timeout: 15000, signal, trusted: true, headers: HTML_HEADERS, maxBytes: 2_500_000 });
-  checkStatus("brave", r.status);
+  checkStatus("brave", r.status, r.text);
   const $ = cheerio.load(r.text);
   const out: SearchHit[] = [];
   $('div.snippet[data-type="web"]').each((_, el) => {
@@ -247,7 +259,7 @@ export async function ddgHtmlSearch(q: string, signal: AbortSignal): Promise<Sea
 export async function bingSearch2(q: string, signal: AbortSignal): Promise<SearchHit[]> {
   await guard("bing");
   const r = await http(`https://www.bing.com/search?q=${encodeURIComponent(q)}&count=20&setlang=en&cc=us`, { timeout: 14000, signal, trusted: true, headers: HTML_HEADERS });
-  checkStatus("bing", r.status);
+  checkStatus("bing", r.status, r.text);
   const $ = cheerio.load(r.text);
   const out: SearchHit[] = [];
   $("li.b_algo").each((_, el) => {
@@ -343,7 +355,7 @@ export async function multiSearch(q: string, o: MultiSearchOpts): Promise<{ hits
 }
 
 /** المحركات التي تحترم علامات الاقتباس (نتائجها تستحق التحقق بقراءة الصفحة حتى لو خلا المقتطف من المصطلح) */
-export const QUOTE_RESPECTING = new Set(["yahoo_jp", "seznam", "brave", "serpapi", "google_cse", "duckduckgo", "naver"]);
+export const QUOTE_RESPECTING = new Set(["yahoo_jp", "seznam", "brave", "bing", "serpapi", "google_cse", "duckduckgo", "naver"]);
 
 /* ------------------------------------------ قارئ صفحات النتائج ------------------------------------------ */
 
@@ -381,13 +393,13 @@ function escRe(s: string) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** نمط البحث عن الهدف في نص الصفحة: الهاتف بأي فواصل، والمعرّفات بحدود كلمة */
+/** نمط البحث عن الهدف في نص الصفحة: الهاتف بأي فواصل، والمعرّفات/النصوص بتطبيع عربي وحدود كلمة */
 export function termPattern(term: string, kind: "phone" | "handle" | "text"): RegExp {
   if (kind === "phone") {
-    const d = term.replace(/\D/g, "").slice(-9);
-    return new RegExp(d.split("").join("[\\s\\-.()\\u00a0]{0,2}"), "g");
+    const d = toAsciiDigits(term).replace(/\D/g, "").slice(-9);
+    return new RegExp(`(?<!\\d)${d.split("").join("[\\s\\-.()\\u00a0]{0,2}")}(?!\\d)`, "g");
   }
-  const t = term.replace(/^@/, "").trim();
+  const t = normAr(term).replace(/^@/, "").trim();
   return new RegExp(`(?<![\\p{L}\\p{N}_])@?${escRe(t)}(?![\\p{L}\\p{N}_])`, "giu");
 }
 
@@ -434,8 +446,9 @@ export async function readSearchPage(url: string, term: string, kind: "phone" | 
   } catch (e) {
     out.error = (e instanceof Error ? e.message : String(e)).slice(0, 120);
   }
-  // بديل القارئ عند الحجب/جدار الدخول/الصفحات المرسومة بالجافاسكربت
-  if (text.replace(/\s+/g, "").length < 300 && !signal.aborted) {
+  // بديل القارئ عند الحجب/جدار الدخول/صفحات التحدّي الآلي (حتى لو تجاوزت 300 حرف)
+  const isErrDirect = Boolean(text && ERROR_PAGE_RE.test(text.slice(0, 3000)));
+  if ((isErrDirect || text.replace(/\s+/g, "").length < 300) && !signal.aborted) {
     const md = await readerFetch(url, { signal, timeout: 18000 }).catch(() => null);
     if (md) {
       out.via = "reader";
@@ -445,8 +458,8 @@ export async function readSearchPage(url: string, term: string, kind: "phone" | 
       const body = md.split(/Markdown Content:\s*/)[1] ?? md;
       text = `${out.title ?? ""} — ${out.description ?? ""} — ${body.replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\s+/g, " ").slice(0, 30000)}`;
       links = [...new Set([...links, ...extractUrls(body)])];
-      out.emails = [...new Set([...out.emails, ...extractEmails(body)])].slice(0, 12);
-      out.phones = [...new Set([...out.phones, ...extractPhones(body.slice(0, 8000))])].slice(0, 8);
+      out.emails = [...new Set([...out.emails, ...extractEmails(body)])].slice(0, 15);
+      out.phones = [...new Set([...out.phones, ...extractPhones(body.slice(0, 25000))])].slice(0, 10);
       out.image ||= body.match(/!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/)?.[1];
       out.site ||= hostOf(url);
       out.kind ||= cls ? "profile" : "page";
@@ -460,9 +473,10 @@ export async function readSearchPage(url: string, term: string, kind: "phone" | 
     return out;
   }
   out.ok = true;
-  // مواضع ذكر الهدف + مقاطع السياق
+  // مواضع ذكر الهدف + مقاطع السياق (مطابقة مُطبَّعة عربياً مع استقطاع المقاطع من النص الأصلي)
   const re = termPattern(term, kind);
-  const hay = `${text} ${decodeURIComponentSafe(url)}`;
+  const normText = kind === "phone" ? toAsciiDigits(text) : normAr(text);
+  const hay = `${normText} ${kind === "phone" ? toAsciiDigits(decodeURIComponentSafe(url)) : normAr(decodeURIComponentSafe(url))}`;
   const positions: number[] = [];
   for (const m of hay.matchAll(re)) {
     positions.push(m.index ?? 0);
@@ -589,9 +603,11 @@ export async function xRealtimeSearch(term: string, kind: "phone" | "handle" | "
   if (kind === "handle" && /^[A-Za-z0-9_]{1,15}$/.test(t)) plan.push({ q: `ID:${t}`, rel: "by_target" }, { q: `@${t}`, rel: "mentions_target" });
   else if (kind === "handle") plan.push({ q: t, rel: "contains_term" });
   else if (kind === "phone") {
-    const d = t.replace(/\D/g, "");
+    const d = toAsciiDigits(t).replace(/\D/g, "");
     plan.push({ q: d, rel: "contains_term" });
-    if (d.length > 10) plan.push({ q: `0${d.slice(-10)}`, rel: "contains_term" });
+    const pn = parsePhoneNumberFromString(t.startsWith("+") ? t : `+${d}`);
+    const natJoined = pn ? pn.formatNational().replace(/\D/g, "") : "";
+    if (natJoined && natJoined !== d) plan.push({ q: natJoined, rel: "contains_term" });
   } else plan.push({ q: `"${t}"`, rel: "contains_term" });
 
   const seen = new Set<string>();

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { edges, entities, investigations, logs, results } from "@/db/schema";
 import { classifyUrl, detectType, normalizeEntity, ACCOUNT_TYPES } from "@/lib/detect";
@@ -11,8 +11,9 @@ import { after } from "next/server";
 import { randomUUID } from "node:crypto";
 import type { AnchorProfile, Candidate, CtxEntity, ModuleCtx, ModuleDef, ModuleOutput, Origin } from "./types";
 import { bumpKeyUse } from "./key-usage";
-import { fetchAvatarDhash, getKeys, handleEntropy, hostOf, isBoilerplate, isGenericName, looksLikeRealName } from "./util";
+import { fetchAvatarDhash, getKeys, handleEntropy, hostOf, isBoilerplate, isGenericName, looksLikeRealName, pool } from "./util";
 import { recordModuleStat, setToolsCooldown, toolsCoolingDown } from "./module-stats";
+import { gradeEntity } from "./admiralty";
 
 type Opts = InvOptions & { scope: Scope };
 
@@ -68,8 +69,8 @@ const MAX_MODULE_SEC = Number(process.env.NEXUS_MAX_MODULE_SEC ?? 90);
 /** أقصى عدد جولات للحصاد التدريجي (قراءة دفعات متتالية من لقطات الأرشيف عبر الدفعات/الاستكمال) */
 const PARTIAL_MAX_ROUNDS = Number(process.env.NEXUS_PARTIAL_ROUNDS ?? 6);
 const LEASE_SEC = 60;
-/** المهلة الصلبة بعد الميزانية: تُلغى الطلبات الجارية قبل أن يقتل Vercel الدالة (maxDuration = 300ث) */
-const HARD_CUTOFF_MS = SERVERLESS ? Math.min(RUN_BUDGET_MS + 60_000, 250_000) : Number.POSITIVE_INFINITY;
+/** المهلة الصلبة بعد الميزانية: تترك هامش ≥75ث لـ selfContinue قبل سقف Vercel (maxDuration = 300ث) */
+const HARD_CUTOFF_MS = SERVERLESS ? Math.min(RUN_BUDGET_MS + 45_000, 225_000) : Number.POSITIVE_INFINITY;
 
 /**
  * استكمال ذاتي: بعد انتهاء ميزانية الاستدعاء تستدعي الدالة نفسها دفعة جديدة —
@@ -420,10 +421,16 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
       return "dropped";
     }
   }
-  // بريد مؤسسي عام (info@/support@…) لا يمثل هوية — يبقى في النتائج لا في الشجرة
-  if (!manual && cand.type === "email" && /^(info|admin|support|security|contact|noreply|no-reply|hello|help|press|media|sales|billing|office|abuse|postmaster)$/i.test(raw.split("@")[0])) {
-    state.noiseDropped = (state.noiseDropped ?? 0) + 1;
-    return "dropped";
+  // بريد مؤسسي عام على نطاقات منصات كبرى = ضجيج؛ أما على نطاق الهدف الخاص/الشركات الصغيرة فيبقى كنقطة تواصل قيّمة
+  if (!manual && cand.type === "email") {
+    const [elocal, edom] = raw.toLowerCase().split("@");
+    const isGenericRole = /^(info|admin|support|security|contact|noreply|no-reply|hello|help|press|media|sales|billing|office|abuse|postmaster)$/i.test(elocal ?? "");
+    const isNoReply = /^(noreply|no-reply|abuse|postmaster|mailer-daemon|donotreply)$/i.test(elocal ?? "");
+    const isPlatformDom = Boolean(edom && isSharedPlatformHost(edom));
+    if (isNoReply || (isGenericRole && (isPlatformDom || /^(gmail|yahoo|hotmail|outlook|icloud|proton|protonmail|aol|yandex)\./i.test(edom ?? "")))) {
+      state.noiseDropped = (state.noiseDropped ?? 0) + 1;
+      return "dropped";
+    }
   }
   // أصل غير مؤكّد هو حساب عام ضخم: لا نشتق منه حسابات/روابط الآخرين (منع الانجراف إلى المشاهير والعلامات التجارية)
   if (!manual && parent.publicFigure && !parent.corroborated && cand.origin !== "self") {
@@ -438,8 +445,8 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
   // ما حذفه المحقق (مع فروعه) لا يُعاد اكتشافه تلقائياً
   if (!manual && state.blocked?.has(n.key)) return "dropped";
 
-  // الاسم في هوية الهدف يجب أن يبدو اسماً بشرياً حقيقياً (لا عنواناً لصفحة أو اسم مشروع أو معرّفاً)
-  if (type === "name" && !looksLikeRealName(raw)) return "dropped";
+  // الاسم في هوية الهدف المكتشف تلقائياً يجب أن يبدو اسماً بشرياً حقيقياً (الإدخال اليدوي مسموح دائماً)
+  if (!manual && type === "name" && !looksLikeRealName(raw)) return "dropped";
   if (scope.blockTypes.includes(type)) return "dropped";
   if (scope.allowTypes.length && !scope.allowTypes.includes(type)) return "dropped";
   const low = raw.toLowerCase();
@@ -528,10 +535,22 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
   const specialize = !depthAllowed(depth, opts) && depth === opts.maxDepth + 1 && (SPECIALIST_TYPES.has(type) || type === "account") && processable && !driftBlocked && !isConnection;
   const status = isConnection || !processable || cand.terminal || archived || isMediaLeaf || driftBlocked ? "done" : !depthAllowed(depth, opts) ? (specialize ? "pending" : "leaf") : "pending";
 
+  const admiralty = gradeEntity({
+    sourceModule: mod,
+    corroborated: isCorr,
+    provisional,
+    origin: cand.origin,
+    depth,
+    confidence: rel,
+    corroborationReasons: Array.isArray(cand.data?.corroboration_reasons) ? (cand.data.corroboration_reasons as unknown[]) : undefined,
+  });
   const data: Record<string, unknown> = {
     ...(decodeDeep(cand.data ?? {}) as Record<string, unknown>),
     ...(specialize ? { specialize: true } : {}),
     corroborated: isCorr,
+    admiralty: admiralty.code,
+    admiralty_rel: admiralty.reliability,
+    admiralty_cred: admiralty.credibility,
     ...(provisional ? { provisional: true, provisional_hop: provisionalHop, provisional_reason: cand.origin === "handle_match" ? `نفس معرّف الهدف وهو عالي التفرّد (${handleEntropy(candHandle)}) — يُحلَّل بعمق؛ الهوية غير مؤكّدة بعد` : "سمة/رابط معلن من مرشّح قوي" } : {}),
     relevance: rel,
     relevance_band: band(rel),
@@ -569,7 +588,12 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
       const upgradingFriend = isCorr && ex[0].data?.origin === "friend";
       // ترقية إلى مؤكّد/مرشّح قوي → يُعاد إلى الطابور لتشغيل الوحدات العميقة التي تُخطّيت وهو «غير مؤكّد»
       const upgradingTrust = (isCorr && !ex[0].data?.corroborated) || (provisional && !ex[0].data?.provisional && !ex[0].data?.corroborated);
-      if ((upgradingFriend || upgradingTrust) && processable && !cand.terminal) await db.update(entities).set({ status: depthAllowed(depth, opts) ? "pending" : "leaf" }).where(eq(entities.id, eid));
+      if ((upgradingFriend || upgradingTrust) && processable && !cand.terminal) {
+        await db
+          .update(entities)
+          .set({ status: depthAllowed(depth, opts) ? "pending" : "leaf" })
+          .where(and(eq(entities.id, eid), ne(entities.status, "running")));
+      }
       const patch = {
         ...(isCorr ? { corroborated: true } : {}),
         ...(provisional && !isCorr ? { provisional: true, provisional_hop: provisionalHop } : {}),
@@ -733,8 +757,11 @@ async function runModuleOnEntity(state: RunState, mod: ModuleDef, row: CtxEntity
     out = r.out;
     ms += r.ms;
   }
-  // قُطع الاستدعاء: نتيجة ملغاة لا تُحفظ (يُعاد تشغيل الكيان في الدفعة التالية)
-  if (state.cutoff) return 0;
+  // قُطع الاستدعاء: إن لم تُنجز الوحدة شيئاً نعيدها للطابور؛ وإن أنتجت مرشّحين بالفعل نحفظها كـ partial حتى لا يضيع العمل
+  if (state.cutoff && (!out.ok || !out.candidates.length)) return 0;
+  if (state.cutoff && out.ok && out.candidates.length) {
+    out = { ...out, data: { ...(out.data && typeof out.data === "object" ? (out.data as Record<string, unknown>) : {}), partial: true, cutoff_saved: true } };
+  }
   // «لا نتائج» ليست خطأً: لا أرشيف/لا وسائط/لا تغريدات/الحساب غير موجود ← نتيجة فارغة موثّقة (لا تُحتسب فشلاً)
   let accountMissing = false;
   if (!out.ok && isNoDataError(out.error)) {
@@ -1063,27 +1090,27 @@ async function worker(state: RunState, keys: Record<string, string>) {
         await db.update(entities).set({ status: "skipped" }).where(eq(entities.id, ent.id));
         continue;
       }
-      // استكمال بعد قطع/دفعة سابقة: لا تُعاد وحدة لها نتيجة ناجحة محفوظة لهذا الكيان (منع التكرار والنتائج المزدوجة)
-      const prior = await db
-        .select({ module: results.module, skipped: sql<string | null>`${results.data}->>'skipped'` })
-        .from(results)
-        .where(and(eq(results.entityId, ent.id), eq(results.ok, 1)));
-      // نتيجة «تُخطّي لأنه غير مؤكّد» لا تُعدّ منجزة بعد أن صار الكيان مؤكّداً أو مرشّحاً قوياً
+      // استعلام واحد مدمج بدل استعلامَين متكررَين على results لنفس الكيان
+      const priorRes = await db.execute(sql`
+        SELECT module,
+               data->>'skipped' AS skipped,
+               (data->>'partial' = 'true' AND COALESCE((data->>'round')::int, 1) < ${PARTIAL_MAX_ROUNDS}) AS is_partial
+          FROM results
+         WHERE entity_id = ${ent.id} AND ok = 1`);
+      const prior = priorRes.rows as { module: string; skipped: string | null; is_partial: boolean }[];
       const trustedNow = ent.depth === 0 || ent.data?.corroborated === true || ent.data?.provisional === true;
-      const partialRows = await db.execute(sql`SELECT module FROM results WHERE entity_id = ${ent.id} AND ok = 1 AND data->>'partial' = 'true' AND COALESCE((data->>'round')::int, 1) < ${PARTIAL_MAX_ROUNDS}`);
-      const partialMods = new Set((partialRows.rows as { module: string }[]).map((r) => r.module));
-      const doneMods = new Set(prior.filter((p) => !(trustedNow && p.skipped && /غير مؤكّد/.test(p.skipped)) && !partialMods.has(p.module)).map((p) => p.module));
+      const doneMods = new Set(prior.filter((p) => !(trustedNow && p.skipped && /غير مؤكّد/.test(p.skipped)) && !p.is_partial).map((p) => p.module));
       // P-25: كيان متخصص (فوق حد العمق) → وحداته المتخصصة فقط، بلا توسّع عام
       const base = ent.data?.specialize === true ? (ent.type === "account" ? all : all.filter((m) => isSpecialistBurst(m, ent.type))) : all;
-      // P-26: وحدات معطّلة في هذه الجلسة: محجوبة منصة ≥3 مرات، أو فارغة دائماً ≥4 بلا أي عائد
+      // إصلاح v3: لا تُقتل الوحدة بسبب «لا نتائج / الحساب غير موجود» على أول 4 كيانات — تُوقَف مؤقتاً فقط عند حجب policy متكرر (≥4)
       const chronicOff = (m: ModuleDef) => {
         const f = state.feedback?.get(m.id);
         if (!f) return false;
-        return (f.policy ?? 0) >= 3 || (f.empty >= 4 && f.useful === 0);
+        return (f.policy ?? 0) >= 4;
       };
       const usable = base.filter((m) => !doneMods.has(m.id) && !chronicOff(m));
       const cut = base.filter((m) => !doneMods.has(m.id) && chronicOff(m));
-      if (cut.length) await addLog(state.id, "info", `⛔ تخطّي وحدات معطّلة: ${cut.map((m) => m.id).join("، ")}`);
+      if (cut.length) await addLog(state.id, "info", `⛔ تخطّي وحدات محجوبة مؤقتاً: ${cut.map((m) => m.id).join("، ")}`);
       // ترتيب ذكي: CLI والوحدات غير المُشغَّلة أولاً، تقليل التكرار بين العائلات، تعلم من نتائج الجلسة
       const mods = rankModules(ent.type, usable, ent, state.feedback);
       if (trustedNow && prior.some((p) => p.skipped && /غير مؤكّد/.test(p.skipped))) {
@@ -1096,15 +1123,11 @@ async function worker(state: RunState, keys: Record<string, string>) {
       // P-02: المستوى المُعلن نفسه يُمرَّر ويُسجَّل في كل سطر بداية وحدة
       const f = state.opts.scope.focus;
       await addLog(state.id, "info", `▶ [عمق ${ent.depth}/${state.opts.maxDepth}] [تركيز ${f}≥${state.opts.scope.minRelevance}] ${ent.type}: ${ent.value} → ${mods.map((m) => m.id).join("، ")}`);
-      // تشغيل تكيفي: أدوات CLI الحقيقية (أغنى معلومات) تُشغَّل أولاً بمهلتها الكاملة لتنجح فعلاً،
-      // ثم بقية الوحدات بحد تزامن 4 (يوازن السرعة/الطلبات دون تجويع CLI)
-      // التحديث 2026-12-20: ترتيب خفيف-أولاً مستقر — الوحدات البطيئة (أرشيف/X العميق/WMN) تُنفَّذ بعد
-      // السريعة حتى لا تملأ ميزانية الدفعة وحدها (الكيانات غير المكتملة تعود للطابور تلقائياً فلا يضيع عملها).
-      const HEAVY_RE = /x_archive|archive_deep|tiktok_deep|wmn_enum/;
+      // ترقية v3: حوض تزامن انزلاقي (pool) بدل حاجز الموجات — يلغي انتظار 3 خانات فارغة خلف وحدة واحدة بطيئة
+      const HEAVY_RE = /x_archive|archive_deep|archive_harvest|tiktok_deep|wmn_enum|web_search|subdomain_passive|domain_intel/;
       const res: PromiseSettledResult<number>[] = [];
       const cliMods = mods.filter((m) => /external_tools/.test(m.id));
       const restMods = mods.filter((m) => !/external_tools/.test(m.id)).sort((a, b) => Number(HEAVY_RE.test(a.id)) - Number(HEAVY_RE.test(b.id)));
-      // P-27: الأدوات الثقيلة (تشغيل/تثبيت CLI) تعمل بالتوازي مع بقية الوحدات — كانت تمنعها دقيقةً كاملة
       const cliDone = (async () => {
         const out: PromiseSettledResult<number>[] = [];
         for (const m of cliMods) {
@@ -1116,12 +1139,13 @@ async function worker(state: RunState, keys: Record<string, string>) {
         }
         return out;
       })();
-      const CONC = 4;
-      for (let i = 0; i < restMods.length; i += CONC) {
-        const chunk = restMods.slice(i, i + CONC);
-        const settled = await Promise.allSettled(chunk.map((m) => runModuleOnEntity(state, m, ent, keys, false)));
-        res.push(...settled);
-      }
+      await pool(restMods, 4, async (m) => {
+        try {
+          res.push({ status: "fulfilled", value: await runModuleOnEntity(state, m, ent, keys, false) });
+        } catch (e) {
+          res.push({ status: "rejected", reason: e });
+        }
+      });
       res.push(...(await cliDone));
       const failed = res.filter((r) => r.status === "rejected").length;
       // وحدة حصاد تدريجي لم تكتمل (ما زالت هناك لقطات غير مقروءة) → يبقى الكيان في الطابور لجولة قراءة تالية

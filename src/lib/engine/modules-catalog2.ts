@@ -226,10 +226,13 @@ const subdomainPassive: ModuleDef = {
         .catch(() => (per.threatminer = -1)),
     ]);
     const subs = Array.from(all).sort();
-    const resolved: { host: string; ips: string[] }[] = [];
+    const resolved: { host: string; ips: string[]; cnames?: string[] }[] = [];
     await pool(subs.slice(0, 60), 12, async (h) => {
-      const ips = await dns.resolve4(h).catch(() => [] as string[]);
-      if (ips.length) resolved.push({ host: h, ips });
+      const [ips, cnames] = await Promise.all([
+        dns.resolve4(h).catch(() => [] as string[]),
+        dns.resolveCname(h).catch(() => [] as string[]),
+      ]);
+      if (ips.length || cnames.length) resolved.push({ host: h, ips, ...(cnames.length ? { cnames } : {}) });
     });
     const uniqIps = Array.from(new Set(resolved.flatMap((r) => r.ips))).slice(0, 12);
     const internetdb: Record<string, unknown>[] = [];
@@ -670,11 +673,16 @@ const nameVariants: ModuleDef = {
       const seen = knownEmails.filter((e) => e.endsWith(`@${d}`));
       const observed = new Set<string>();
       for (const e of seen) {
-        const local = e.split("@")[0];
-        for (const [p, fn] of Object.entries(patterns)) {
-          const sample = local.split(/[._]/);
-          if (sample.length >= 1 && fn("john", "smith").replace(/john|smith|j|s/g, "x") === local.replace(/[a-z]+/g, (m) => (m.length === 1 ? "x" : "x"))) observed.add(p);
+        const local = e.split("@")[0].toLowerCase();
+        // إصلاح v3: كشف دقيق لأنماط البريد المؤسسي (يميز first.last عن f.last ويدعم firstlast / flast / lastf)
+        if (first && last) {
+          for (const [p, fn] of Object.entries(patterns)) {
+            if (local === fn(first, last)) observed.add(p);
+          }
         }
+        if (/^[a-z]{2,}\.[a-z]{2,}$/.test(local)) observed.add("first.last");
+        else if (/^[a-z]\.[a-z]{2,}$/.test(local)) observed.add("f.last");
+        else if (/^[a-z]{2,}_[a-z]{2,}$/.test(local)) observed.add("first_last");
       }
       if (!first || !last) continue;
       for (const [p, fn] of Object.entries(patterns)) {
@@ -788,10 +796,11 @@ const youtubeDeep: ModuleDef = {
     const uniq = Array.from(new Map(vids.map((x) => [x.id, x])).values());
     const details: Record<string, unknown>[] = [];
     const cands: Candidate[] = [];
-    for (const vid of uniq.slice(0, 3)) {
-      if (ctx.signal.aborted) break;
+    // ترقية v3: فحص حتى 6 فيديوهات بالتوازي (pool=3) بدل 3 تسلسلياً
+    await pool(uniq.slice(0, 6), 3, async (vid) => {
+      if (ctx.signal.aborted) return;
       const w = await http(`https://www.youtube.com/watch?v=${vid.id}`, { trusted: true, timeout: 20000, signal: ctx.signal, maxBytes: 3_000_000, headers: YT_HEADERS }).catch(() => null);
-      if (!w?.ok) continue;
+      if (!w?.ok) return;
       const pr = extractJsonAfter(w.text, "ytInitialPlayerResponse") as Record<string, unknown> | null;
       const vd = (pr?.videoDetails ?? {}) as Record<string, unknown>;
       const mf = ((pr?.microformat as Record<string, unknown>)?.playerMicroformatRenderer ?? {}) as Record<string, unknown>;
@@ -827,7 +836,7 @@ const youtubeDeep: ModuleDef = {
         transcript_excerpt: transcript,
       });
       cands.push(...textCandidates(descText, ctx.entity.data?.corroborated ? 72 : 60, "link", "رابط في وصف فيديو القناة"));
-    }
+    });
     return ok(
       { channel: v, videos_listed: uniq.length, videos: uniq.slice(0, 30), deep: details },
       dedupeCandidates(cands).slice(0, 20),

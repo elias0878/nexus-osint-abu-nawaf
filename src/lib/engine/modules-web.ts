@@ -141,10 +141,17 @@ export function buildQueries(type: string, value: string): { q: string; term: st
     // الصيغة المحلية المتصلة (مثل 01559467755) هي الأكثر انتشاراً في الإعلانات والصفحات العربية — كانت غائبة
     const localJoined = pn ? pn.formatNational().replace(/\D/g, "") : "";
     const forms = [localJoined, pn?.number, pn?.formatInternational(), digits].filter((f): f is string => Boolean(f) && f!.replace(/\D/g, "").length >= 7);
-    return [...new Set(forms)].slice(0, 3).map((f) => ({ q: `"${f}"`, term: digits.slice(-9) }));
+    return [...new Set(forms)].slice(0, 4).map((f) => ({ q: `"${f}"`, term: digits.slice(-9) }));
   }
   if (type === "domain") return [{ q: `"${v}" -site:${v}`, term: v }, { q: `site:${v} (contact OR about OR team OR "@${v}")`, term: v }];
-  if (type === "name") return [{ q: `"${v}"`, term: v }, { q: `"${v}" (site:linkedin.com/in OR site:github.com OR site:x.com OR site:orcid.org)`, term: v }];
+  if (type === "name") {
+    const isAr = /[\u0600-\u06FF]/.test(v);
+    return [
+      { q: `"${v}"`, term: v },
+      { q: `"${v}" (${isAr ? "site:facebook.com OR site:instagram.com OR site:x.com OR site:t.me OR site:youtube.com" : "site:linkedin.com/in OR site:github.com OR site:x.com OR site:orcid.org"})`, term: v },
+      { q: `"${v}" (${isAr ? "جامعة OR شركة OR مهندس OR دكتور OR بريد OR هاتف" : "email OR contact OR github OR author"})`, term: v },
+    ];
+  }
   if (type === "crypto") return [{ q: `"${v}"`, term: v }];
   if (type === "url") return [{ q: `"${v}"`, term: v }];
   return [{ q: `"${v}"`, term: v }];

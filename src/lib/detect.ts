@@ -163,7 +163,7 @@ const RULES: UrlRule[] = [
     url: (h) => `https://x.com/${h}`,
   },
   {
-    re: /^(?:https?:\/\/)?(?:www\.|m\.|vm\.)?tiktok\.com\/@([A-Za-z0-9_.]{2,24})(?:[/?#]|$)/i,
+    re: /^(?:https?:\/\/)?(?:www\.|m\.|vm\.|vt\.)?tiktok\.com\/@([A-Za-z0-9_.]{2,24})(?:[/?#]|$)/i,
     platform: "tiktok",
     type: "tiktok_account",
     url: (h) => `https://www.tiktok.com/@${h}`,
@@ -172,7 +172,7 @@ const RULES: UrlRule[] = [
     re: /^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9\-]{1,39})(?:[/?#]|$)/i,
     platform: "github",
     type: "github_account",
-    bad: /^(features|about|pricing|login|join|topics|orgs|sponsors|marketplace|explore|settings|collections|trending|enterprise|security|site|apps|readme|customer-stories|team|search|notifications|pulls|issues|new|contact|events|codespaces|copilot|solutions|resources|partners|mobile|skills|mcp|newsletter|education|services|sitemap|git-guides|advisories|account|why-github|open-source|platform|trust-center|signup|blog| status)$/i,
+    bad: /^(features|about|pricing|login|join|topics|orgs|sponsors|marketplace|explore|settings|collections|trending|enterprise|security|site|apps|readme|customer-stories|team|search|notifications|pulls|issues|new|contact|events|codespaces|copilot|solutions|resources|partners|mobile|skills|mcp|newsletter|education|services|sitemap|git-guides|advisories|account|why-github|open-source|platform|trust-center|signup|blog|status)$/i,
     url: (h) => `https://github.com/${h}`,
   },
   {
@@ -183,7 +183,7 @@ const RULES: UrlRule[] = [
     url: (h) => `https://www.instagram.com/${h}/`,
   },
   {
-    re: /^(?:https?:\/\/)?(?:www\.)?(?:t|telegram)\.me\/(?:s\/)?([A-Za-z0-9_]{4,32})(?:[/?#]|$)/i,
+    re: /^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\/(?:s\/)?([A-Za-z0-9_]{4,32})(?:[/?#]|$)/i,
     platform: "telegram",
     type: "telegram_account",
     bad: /^(joinchat|share|addstickers|addlist|proxy|socks|login|iv|c|s|blog|apps|faq|privacy|tos|contact)$/i,

@@ -159,6 +159,7 @@ export default function HomePage() {
   }, []);
 
   const refresh = useCallback(() => {
+    if (typeof document !== "undefined" && document.hidden) return;
     fetch("/api/investigations", { cache: "no-store" })
       .then((r) => r.json())
       .then((d) => {
@@ -179,10 +180,15 @@ export default function HomePage() {
       }
     }, 0);
     fetch("/api/modules").then((r) => r.json()).then((d) => setModules(d.modules ?? [])).catch(() => {});
-    const t = setInterval(refresh, 5000);
+    const t = setInterval(refresh, 6000);
+    const onVis = () => {
+      if (!document.hidden) refresh();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       clearTimeout(t0);
       clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [refresh]);
 
@@ -282,22 +288,58 @@ export default function HomePage() {
   };
   const toggleModule = (id: string) => upd({ excludedModules: opts.excludedModules.includes(id) ? opts.excludedModules.filter((x) => x !== id) : [...opts.excludedModules, id] });
 
+  const liveCount = list.filter((i) => i.status === "running" || i.status === "queued").length;
+  const doneCount = list.filter((i) => i.status === "done").length;
+
   return (
-    <main className="mx-auto max-w-6xl px-4 py-8">
-      <header className="mb-8 flex items-center justify-between">
-        <h1 className="text-3xl font-black tracking-tight">
-          <span className="bg-gradient-to-l from-cyan-300 to-violet-400 bg-clip-text text-transparent">NEXUS</span> <span className="text-slate-400">OSINT</span>
-        </h1>
-        <div className="flex flex-wrap items-center justify-end gap-2">
+    <main className="mx-auto max-w-6xl px-4 py-7">
+      <header className="nexus-glass mb-6 flex flex-col gap-4 rounded-2xl px-5 py-4 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex items-center gap-3.5">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src="/brand/nexus-logo.svg" alt="NEXUS OSINT" className="h-11 w-11 rounded-xl border border-cyan-500/30 bg-slate-950/70 p-1 shadow-lg shadow-cyan-950/50" />
+          <div>
+            <div className="flex items-center gap-2">
+              <h1 className="text-2xl font-black tracking-tight">
+                <span className="bg-gradient-to-l from-cyan-300 via-sky-300 to-violet-400 bg-clip-text text-transparent">NEXUS</span>{" "}
+                <span className="text-slate-200">OSINT</span>
+              </h1>
+              <span className="mono rounded-full border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-bold text-cyan-300">v3.0</span>
+            </div>
+            <p className="text-[11px] text-slate-400">منصّة الاستخبارات مفتوحة المصدر · تقييم Admiralty A–F / 1–6 · ربط المتتبّعات</p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
           <RoleBar />
-          <button onClick={openCleanup} title="معاينة ثم تأكيد: حذف المؤقت المنتهي وتقليم سجلات المؤقت فقط (بوابة موافقة)" className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs hover:border-rose-400">🧹 تنظيف…</button>
-          <button onClick={() => setShowSettings(true)} className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs hover:border-cyan-400">🔑 API والمحركات</button>
+          <button onClick={openCleanup} title="معاينة ثم تأكيد: حذف المؤقت المنتهي وتقليم سجلات المؤقت فقط (بوابة موافقة)" className="rounded-lg border border-slate-700/80 bg-slate-900/50 px-3 py-1.5 text-xs transition hover:border-rose-400/70 hover:text-rose-200">🧹 تنظيف…</button>
+          <button onClick={() => setShowSettings(true)} className="rounded-lg border border-cyan-600/50 bg-cyan-500/10 px-3 py-1.5 text-xs text-cyan-200 transition hover:border-cyan-400 hover:bg-cyan-500/20">🔑 API والمحركات</button>
         </div>
       </header>
 
-      {note && <div className="mb-4 rounded-lg border border-slate-700 bg-slate-900/60 px-3 py-2 text-sm text-slate-300">{note}</div>}
+      <div className="mb-5 grid grid-cols-2 gap-3 md:grid-cols-4">
+        <div className="nexus-kpi rounded-xl px-4 py-3">
+          <div className="text-[11px] text-slate-400">إجمالي التحقيقات</div>
+          <div className="mono mt-0.5 text-xl font-black text-slate-100">{list.length}</div>
+        </div>
+        <div className="nexus-kpi rounded-xl px-4 py-3">
+          <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+            {liveCount > 0 && <span className="live-dot inline-block h-2 w-2 rounded-full bg-cyan-400" />}
+            نشط الآن
+          </div>
+          <div className={`mono mt-0.5 text-xl font-black ${liveCount > 0 ? "text-cyan-300" : "text-slate-300"}`}>{liveCount}</div>
+        </div>
+        <div className="nexus-kpi rounded-xl px-4 py-3">
+          <div className="text-[11px] text-slate-400">مكتمل</div>
+          <div className="mono mt-0.5 text-xl font-black text-emerald-300">{doneCount}</div>
+        </div>
+        <div className="nexus-kpi rounded-xl px-4 py-3">
+          <div className="text-[11px] text-slate-400">وحدات الاستخبارات</div>
+          <div className="mono mt-0.5 text-xl font-black text-violet-300">{modules.length || "60"}</div>
+        </div>
+      </div>
 
-      <section className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/40 p-4">
+      {note && <div className="mb-4 rounded-xl border border-slate-700 bg-slate-900/70 px-3.5 py-2.5 text-sm text-slate-200">{note}</div>}
+
+      <section className="nexus-glass space-y-3 rounded-2xl p-4 sm:p-5">
         <div className="flex flex-col gap-2 md:flex-row">
           <textarea
             value={text}

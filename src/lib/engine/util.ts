@@ -289,9 +289,12 @@ export async function waybackSnapshot(url: string, signal?: AbortSignal): Promis
 
 export async function getJson<T = unknown>(url: string, o: HttpOpts = {}): Promise<{ status: number; data: T | null }> {
   const isGet = !o.method || o.method === "GET";
-  if (isGet) {
-    const hit = jsonCache.get(url);
-    if (hit && Date.now() - hit.at < JSON_TTL) return { status: hit.status, data: hit.data as T };
+  const hdrKey = o.headers ? JSON.stringify(Object.entries(o.headers).sort(([a], [b]) => a.localeCompare(b))) : "";
+  const cacheKey = hdrKey ? `${url}|${hdrKey}` : url;
+  const ttl = o.cacheTtlMs ?? JSON_TTL;
+  if (isGet && !o.noCache) {
+    const hit = jsonCache.get(cacheKey);
+    if (hit && Date.now() - hit.at < ttl) return { status: hit.status, data: hit.data as T };
   }
   const r = await http(url, { ...o, headers: { accept: "application/json", ...(o.headers ?? {}) } });
   let data: T | null = null;
@@ -300,8 +303,8 @@ export async function getJson<T = unknown>(url: string, o: HttpOpts = {}): Promi
   } catch {
     data = null;
   }
-  if (isGet && r.status === 200 && data !== null) {
-    jsonCache.set(url, { at: Date.now(), status: r.status, data });
+  if (isGet && !o.noCache && r.status === 200 && data !== null) {
+    jsonCache.set(cacheKey, { at: Date.now(), status: r.status, data });
     if (jsonCache.size > 1500) jsonCache.delete(jsonCache.keys().next().value as string);
   }
   return { status: r.status, data };
@@ -363,18 +366,13 @@ async function archivePace(host: string) {
   if (at > now) await sleep(at - now);
 }
 function hostGate<T>(host: string, fn: () => Promise<T>): Promise<T> {
-  const inner = fn;
-  fn = async () => {
-    await archivePace(host);
-    return inner();
-  };
   let gate = hostSlots.get(host);
   if (!gate) {
     gate = limiter(host.endsWith("archive.org") ? 4 : host.endsWith("github.com") || host.endsWith("api.github.com") ? 3 : 4);
     hostSlots.set(host, gate);
     if (hostSlots.size > 800) hostSlots.delete(hostSlots.keys().next().value as string);
   }
-  return gate(fn);
+  return archivePace(host).then(() => gate(fn));
 }
 
 const jsonCache = new Map<string, { at: number; status: number; data: unknown }>();
@@ -439,10 +437,34 @@ export function extractEmails(text: string): string[] {
   return [...set];
 }
 
+export function toAsciiDigits(s: string): string {
+  return s
+    .replace(/[\u0660-\u0669]/g, (c) => String(c.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (c) => String(c.charCodeAt(0) - 0x06f0));
+}
+
+/** تطبيع عربي موحّد للمقارنة والبحث (يبقي النص الأصلي للعرض) */
+export function normAr(s: string): string {
+  return toAsciiDigits(s)
+    .toLowerCase()
+    .replace(/[\p{M}\u0640]/gu, "")
+    .replace(/[أإآٱ]/g, "ا")
+    .replace(/ة/g, "ه")
+    .replace(/ى/g, "ي")
+    .replace(/ؤ/g, "و")
+    .replace(/ئ/g, "ي");
+}
+
 export function extractPhones(text: string): string[] {
   const set = new Set<string>();
+  const norm = toAsciiDigits(text);
+  // روابط wa.me المباشرة (مثال: wa.me/967771234567 أو api.whatsapp.com/send?phone=967771234567)
+  for (const m of norm.matchAll(/(?:wa\.me\/|whatsapp\.com\/send\?[^"'<>\s]*phone=)\+?([1-9]\d{7,14})(?=$|[\s<)"',.;!?،؛/&#])/gi)) {
+    const pn = parsePhoneNumberFromString(`+${m[1]}`);
+    if (pn && pn.isValid()) set.add(pn.number);
+  }
   // نشترط صيغة دولية صريحة (+ أو 00) مع فاصل منطقي، ثم نتحقق بصرامة عبر libphonenumber-js
-  for (const m of text.matchAll(/(?:^|[\s:(>"'])((?:\+|00)[1-9]\d[\d\s().\-]{6,16}\d)(?=$|[\s<)"',.;!?])/g)) {
+  for (const m of norm.matchAll(/(?:^|[\s:(>"'،؛|\[])((?:\+|00)[1-9]\d[\d\s().\-]{6,16}\d)(?=$|[\s<)"',.;!?،؛|\]])/g)) {
     const cleaned = m[1].replace(/[^\d+]/g, "").replace(/^00/, "+");
     const digits = cleaned.replace(/\D/g, "");
     if (digits.length < 9 || digits.length > 15) continue;
@@ -451,11 +473,11 @@ export function extractPhones(text: string): string[] {
     const pn = parsePhoneNumberFromString(cleaned.startsWith("+") ? cleaned : `+${cleaned}`);
     if (pn && pn.isValid()) set.add(pn.number);
   }
-  // ترقية 2026-12-21: الصيغ المحلية الشائعة في المنشورات العربية (01xxxxxxxxx …)
-  // — تُقبل فقط إذا تحقّق منها libphonenumber كرقم صالح في أحد الدول المستهدفة (لا إيجابيات كاذبة)
+  // الصيغ المحلية الشائعة في المنشورات العربية (متصلة أو بمسافات/شرطات: 077 123 4567 · 077-123-4567 · ٠٧٧١٢٣٤٥٦٧)
   const LOCAL_CC: CountryCode[] = ["YE", "EG", "SA", "AE", "IQ", "QA", "KW", "OM", "BH", "JO", "LB", "SY", "SD", "LY", "PS", "MA", "DZ", "TN", "TR", "PK"];
-  for (const m of text.matchAll(/(?:^|[\s:>("'])(0\d{8,12})(?=$|[\s<)"',.;!?])/g)) {
-    const raw = m[1];
+  for (const m of norm.matchAll(/(?:^|[\s:>("'،؛|\[])(0\d[\d\s\-]{7,13}\d)(?=$|[\s<)"',.;!?،؛|\]])/g)) {
+    const raw = m[1].replace(/[\s\-]/g, "");
+    if (raw.length < 9 || raw.length > 13) continue;
     if (/^(\d)\1{6,}$/.test(raw) || /1234567|0123456|9876543/.test(raw)) continue;
     for (const cc of LOCAL_CC) {
       const pn = parsePhoneNumberFromString(raw, cc);
@@ -468,40 +490,65 @@ export function extractPhones(text: string): string[] {
   return [...set];
 }
 
-export function extractCryptoAddresses(text: string): { type: "btc" | "eth"; address: string }[] {
-  const out: { type: "btc" | "eth"; address: string }[] = [];
+export function extractCryptoAddresses(text: string): { type: "btc" | "eth" | "trx" | "ton" | "sol"; address: string }[] {
+  const out: { type: "btc" | "eth" | "trx" | "ton" | "sol"; address: string }[] = [];
   const seen = new Set<string>();
+  const push = (type: "btc" | "eth" | "trx" | "ton" | "sol", address: string) => {
+    const k = type === "eth" ? address.toLowerCase() : address;
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push({ type, address: type === "eth" ? address.toLowerCase() : address });
+    }
+  };
   // ETH (تجنب commit hashes المسبوقة بـ commit/ أو blob/ أو tree/)
   for (const m of text.matchAll(/(?<![A-Za-z0-9/])(0x[a-fA-F0-9]{40})(?![A-Za-z0-9])/g)) {
-    const addr = m[1].toLowerCase();
-    if (/^0x0+$|^0xdead0+$|^0xffffffff/i.test(addr)) continue;
-    if (!seen.has(addr)) {
-      seen.add(addr);
-      out.push({ type: "eth", address: addr });
-    }
+    if (/^0x0+$|^0xdead0+$|^0xffffffff/i.test(m[1])) continue;
+    push("eth", m[1]);
   }
-  // BTC Bech32 (bc1...) — منخفض الإيجابيات الكاذبة جداً
+  // BTC Bech32 (bc1...)
   for (const m of text.matchAll(/(?<![A-Za-z0-9])(bc1[ac-hj-np-z02-9]{25,59})(?![A-Za-z0-9])/g)) {
-    const addr = m[1];
-    if (!seen.has(addr)) {
-      seen.add(addr);
-      out.push({ type: "btc", address: addr });
+    push("btc", m[1]);
+  }
+  // TRON / USDT-TRC20 (T + 33 Base58)
+  for (const m of text.matchAll(/(?<![A-Za-z0-9])(T[1-9A-HJ-NP-Za-km-z]{33})(?![A-Za-z0-9])/g)) {
+    if (/[a-z]/.test(m[1]) && /\d/.test(m[1])) push("trx", m[1]);
+  }
+  // TON (UQ... / EQ... 48 chars URL-safe base64)
+  for (const m of text.matchAll(/(?<![A-Za-z0-9_-])((?:UQ|EQ)[A-Za-z0-9_-]{46})(?![A-Za-z0-9_-])/g)) {
+    push("ton", m[1]);
+  }
+  // BTC Legacy P2PKH (1...) / P2SH (3...) — يشترط خلط أحرف وأرقام لتفادي الكلمات العشوائية
+  for (const m of text.matchAll(/(?<![A-Za-z0-9/])([13][1-9A-HJ-NP-Za-km-z]{25,34})(?![A-Za-z0-9/])/g)) {
+    const a = m[1];
+    if (/[a-z]/.test(a) && /[A-Z]/.test(a) && /\d/.test(a)) push("btc", a);
+  }
+  // Solana (Base58 32-44) — يُقبل فقط مع سياق محفظة قريب لمنع الإيجابيات الكاذبة
+  if (/\b(sol|solana|phantom|wallet|usdc|spl|address|محفظة|سولانا)\b/i.test(text)) {
+    for (const m of text.matchAll(/(?<![A-Za-z0-9/])([1-9A-HJ-NP-Za-km-z]{32,44})(?![A-Za-z0-9/])/g)) {
+      const a = m[1];
+      if (!seen.has(a) && !/^[13]/.test(a) && !/^T/.test(a) && /[a-z]/.test(a) && /[A-Z]/.test(a) && /\d/.test(a)) push("sol", a);
     }
   }
-  return out.slice(0, 10);
+  return out.slice(0, 15);
 }
 
 export function extractUrls(text: string): string[] {
   const set = new Set<string>();
-  for (const m of text.match(/https?:\/\/[^\s"'<>()\]\[\\]+/g) ?? []) {
-    set.add(m.replace(/[.,;:!?)'"`]+$/, ""));
+  for (const m of text.match(/https?:\/\/[^\s"'<>()\]\[\\،؛]+/g) ?? []) {
+    set.add(m.replace(/[.,;:!?)'"`،؛]+$/, ""));
   }
   return [...set];
 }
 
 export function extractHandles(text: string): string[] {
   const set = new Set<string>();
-  for (const m of text.matchAll(/(?:^|[\s(])@([A-Za-z0-9_]{3,30})\b/g)) set.add(m[1]);
+  // يدعم المعرّفات المنقوطة (@john.doe.ye) والبوادئ الشائعة (: , ، " ' [ | /) مع استبعاد الإيميلات
+  for (const m of text.matchAll(/(?:^|[\s(:,"'،؛\[|/])@([A-Za-z0-9_](?:[A-Za-z0-9_.]*[A-Za-z0-9_])?)(?=$|[\s):,"'،؛\]|/!?])/g)) {
+    const h = m[1];
+    if (h.length >= 3 && h.length <= 32 && !/\.(com|net|org|io|gov|edu|co|me|info|biz|uk|ye|sa|ae|eg)$/i.test(h)) {
+      set.add(h);
+    }
+  }
   return [...set];
 }
 
@@ -752,6 +799,8 @@ export function parsePage(html: string, base: string): PageInfo {
     for (const s of Array.isArray(sameAs) ? sameAs : sameAs ? [sameAs] : []) if (typeof s === "string") verifiedLinks.add(s);
   }
 
+  // نحتفظ بإيميلات وهواتف التذييل (المواقع الشخصية والشركات الصغيرة تضع بيانات التواصل هناك) قبل إزالة القوائم
+  const footerText = $("footer, .site-footer, #footer").text().replace(/\s+/g, " ").trim().slice(0, 4000);
   // إزالة قوائم التنقل والتذييل العامة للموقع لمنع التقاط حسابات المنصة المضيفة بدلاً من الهدف
   $("nav, footer, header[role='banner'], .site-footer, .global-footer, #footer, [role='navigation']").remove();
 
@@ -801,7 +850,11 @@ export function parsePage(html: string, base: string): PageInfo {
   $("script,style,noscript,svg").remove();
   const text = $("body").text().replace(/\s+/g, " ").trim().slice(0, 20000);
   for (const e of extractEmails(text)) emails.add(e);
-  for (const p of extractPhones(text.slice(0, 6000))) phones.add(p);
+  for (const p of extractPhones(text)) phones.add(p);
+  if (footerText) {
+    for (const e of extractEmails(footerText)) emails.add(e);
+    for (const p of extractPhones(footerText)) phones.add(p);
+  }
 
   const baseHost = hostOf(base);
   const socials: PageInfo["socials"] = [];
@@ -859,7 +912,7 @@ const BRANDS =
   /^(snapchat|linktree|linktr\.?ee|beacons|bento|keybase|keybase\.io|telegram|instagram|facebook|tiktok|twitter|x|github|gitlab|codeberg|huggingface|hugging face|reddit|youtube|pinterest|twitch|medium|flickr|steam|steam community|substack|mastodon|dev community|dev\.to|hacker news|lichess|chess\.com|roblox|wattpad|giphy|launchpad|myanimelist|hackerrank|namemc|soundcloud|bandcamp|disqus|about\.me|gravatar|vimeo|behance|dribbble|deviantart|patreon|ko-fi|orcid|wikipedia|wikidata|stackoverflow|stack overflow|npmjs|npm|pypi|crates\.io|login|log in|sign up|sign in|register|just a moment|attention required|access denied|forbidden|page not found|not found|error|404|home|profile|user|account|unknown|anonymous|null|undefined|overview|repositories|contact|contact us|about|about us|welcome|official|example|example domain)$/i;
 
 const BOILERPLATE =
-  /make your link do more|is now on keybase|sign up (to|for)|log ?in to|create an account|join .* today|you can contact .* right away|view .* profile on|download the app|enable javascript|just a moment|checking your browser|attention required|cloudflare|access denied|page not found|doesn.t exist|does not exist|couldn.t find this account|specified profile could not be found|sorry, nobody on reddit|unless you.ve got a time machine|<!doctype|<html|listen to .* on soundcloud|see photos and videos from|final url:|accounts\/login|see everyday moments|authwall|log into facebook|is_from_rle|is one of the millions|join .* on roblox|explore the endless possibilities|learn languages by playing|scientifically proven to work|skip to content|autocomplete results are available/i;
+  /make your link do more|is now on keybase|sign up (?:to|for) (?:x|twitter|instagram|facebook|tiktok|linkedin|pinterest|reddit|github|spotify|see|view|access|continue)|log ?in to (?:x|twitter|instagram|facebook|tiktok|linkedin|pinterest|reddit|continue|view|see)|create an account(?: or log in| to view| to continue)?|you can contact .* right away|view .* profile on|enable javascript|just a moment|checking your browser|attention required|cloudflare|access denied|page not found|doesn.t exist|does not exist|couldn.t find this account|specified profile could not be found|sorry, nobody on reddit|unless you.ve got a time machine|<!doctype|<html|listen to .* on soundcloud|see photos and videos from|final url:|accounts\/login|see everyday moments|authwall|log into facebook|is_from_rle|is one of the millions|join .* on roblox|explore the endless possibilities|learn languages by playing|scientifically proven to work|skip to content|autocomplete results are available/i;
 
 /* ---------- فحص صلة نتيجة البحث (مشترك بين web_search وddg_search وBrave) ---------- */
 /** نص ثنائي/تالف (مقتطفات ملفات PDF/XLSX تفهرسها المحركات) */
@@ -867,7 +920,7 @@ export function isGarbageText(s: string): boolean {
   if (!s) return false;
   const ctrl = (s.match(/[\u0000-\u0008\u000e-\u001f\ufffd]/g) ?? []).length;
   if (ctrl >= 2) return true;
-  const sym = (s.match(/[^\p{L}\p{N}\p{Extended_Pictographic}\s.,:;!?'"()\-–—/@#&%+|·…«»،؛_]/gu) ?? []).length;
+  const sym = (s.match(/[^\p{L}\p{M}\p{N}\p{Extended_Pictographic}\s.,:;!?'"()\-–—/@#&%+|·…«»،؛_]/gu) ?? []).length;
   return s.length > 40 && sym / s.length > 0.12;
 }
 const SOCIAL_CTX =
@@ -890,12 +943,17 @@ export function hitRelevance(h: { title?: string; snippet?: string; url?: string
   const url = safeDecode(h.url ?? "");
   const blob = `${text} ${url}`;
   if (kind === "phone") {
-    const d = term.replace(/\D/g, "").slice(-9);
-    return d.length >= 7 && blob.replace(/\D/g, "").includes(d) ? { ok: true } : { ok: false, reason: "الرقم غير موجود حرفياً" };
+    const d = toAsciiDigits(term).replace(/\D/g, "").slice(-9);
+    if (d.length < 7) return { ok: false, reason: "الرقم قصير جداً" };
+    // نبحث عن نفس تسلسل الأرقام متصلاً أو بفواصل هاتفية فقط — دون دمج أرقام كلمات منفصلة أو اقتطاع من طوابع زمنية طويلة
+    const normBlob = toAsciiDigits(blob);
+    const pattern = d.split("").join("[\\s().\\-]{0,2}");
+    const re = new RegExp(`(?<!\\d)${pattern}(?!\\d)`);
+    return re.test(normBlob) ? { ok: true } : { ok: false, reason: "الرقم غير موجود حرفياً" };
   }
-  const t = term.toLowerCase().replace(/^@/, "").trim();
+  const t = normAr(term).replace(/^@/, "").trim();
   if (t.length < 2) return { ok: false, reason: "مصطلح قصير" };
-  const low = blob.toLowerCase();
+  const low = normAr(blob);
   if (!new RegExp(`(^|[^\\p{L}\\p{N}])${escRe(t)}($|[^\\p{L}\\p{N}])`, "iu").test(low)) return { ok: false, reason: "لا تطابق حرفي بحدود كلمة" };
   // التطابق داخل سلسلة مُرمّزة طويلة (base64/رموز تتبّع/مفاتيح) ليس ذكراً للهدف: «…o2xvt+L2S7kKo2kn…»
   {
@@ -961,7 +1019,8 @@ export function isGenericName(s: string, handle = ""): boolean {
   const low = v.toLowerCase();
   if (!v || v.length < 2 || v.length > 60) return true;
   if (BRANDS.test(low)) return true;
-  if (/\b(on|\||::|—|-)\s*(snapchat|linktree|pinterest|twitch|keybase|telegram|reddit|medium|steam|github|tiktok|instagram|youtube|x|twitter)\b/i.test(v)) return true;
+  // تجنب اعتبار «Malcolm-X» اسماً لمنصة: نشترط مسافة قبل الفاصل أو فاصلاً غير واصلة للاحقة X
+  if (/\b(?:on\s+|\s+[|—]\s+|::\s*|-\s+)(snapchat|linktree|pinterest|twitch|keybase|telegram|reddit|medium|steam|github|tiktok|instagram|youtube|x|twitter)\s*$/i.test(v)) return true;
   if (/^(https?:\/\/|www\.)/i.test(v) || (!/\s/.test(v) && /\.[a-z]{2,}$/i.test(v))) return true;
   if (handle) {
     const nh = handle.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
@@ -973,18 +1032,24 @@ export function isGenericName(s: string, handle = ""): boolean {
 
 export function looksLikeRealName(s: string): boolean {
   const v = s.trim();
-  if (v.length < 3 || v.length > 48) return false;
+  if (v.length < 3 || v.length > 64) return false;
   if (isGenericName(v) || isBoilerplate(v)) return false;
   if (/[0-9@_\/\\:|#<>$%^&*=+~`\[\]{}!?]/.test(v)) return false;
   if (!/\s/.test(v) && /\.[a-z]{2,}$/i.test(v)) return false;
   const words = v.split(/\s+/);
-  // الاسم الشخصي الحقيقي يتكون عادة من كلمتين إلى 4 كلمات بحروف طبيعية
-  // الحرف المفرد الكبير مقبول كاختصار (مثل «Настя З» — اسم + محرف أول، شائع عربياً وروسياً)
-  if (words.length < 2 || words.length > 4) return false;
-  if (words.some((w) => (w.length < 2 && !/^\p{Lu}$/u.test(w)) || /^(the|and|for|with|from|on|of|at|by|official|channel|page|group|team|club|news|bot|inc|llc|ltd|corp|studio|media|games|gaming|tech|labs|app|web|site|blog|shop|store)$/i.test(w))) {
+  // الاسم الشخصي: من كلمتين حتى 6 كلمات (يدعم الأسماء العربية المركبة: محمد بن عبدالله بن سالم آل سعود)
+  // الحرف المفرد مقبول كاختصار في نهاية الاسم (عربياً مثل «علي م» أو لاتينياً/روسياً مثل «Настя З»)
+  if (words.length < 2 || words.length > 6) return false;
+  if (
+    words.some(
+      (w, idx) =>
+        (w.replace(/\p{M}/gu, "").length < 2 && !(idx > 0 && (/^\p{Lu}$/u.test(w) || /^[\u0621-\u064A]$/u.test(w)))) ||
+        /^(the|and|for|with|from|on|of|at|by|official|channel|page|group|team|club|news|bot|inc|llc|ltd|corp|studio|media|games|gaming|tech|labs|app|web|site|blog|shop|store)$/i.test(w),
+    )
+  ) {
     return false;
   }
-  return /^[\p{L}][\p{L}'.\-]*(?:\s+[\p{L}][\p{L}'.\-]*){1,3}$/u.test(v);
+  return /^[\p{L}\p{M}][\p{L}\p{M}'.\-]*(?:\s+[\p{L}\p{M}][\p{L}\p{M}'.\-]*){1,5}$/u.test(v);
 }
 
 export function hostOf(u: string): string {

@@ -221,6 +221,13 @@ export default function InvestigationPage() {
   const [connModal, setConnModal] = useState<{ id: number; title: string } | null>(null);
   const [mode, setMode] = useState<"map" | "tree">("map");
   const [summary, setSummary] = useState<SummaryT | null>(null);
+  const [intelV3, setIntelV3] = useState<{
+    total_trackers_found?: number;
+    shared_tracker_clusters?: { kind: string; id: string; hosts: string[]; host_count: number }[];
+    admiralty_matrix?: { total_entities: number; high_confidence_ab12: number; by_code: Record<string, number> };
+    negative_findings?: { module: string; target: string; engine: string | null; reason: string; checkedAt: string }[];
+  } | null>(null);
+  const etagRef = useRef<string | null>(null);
   const [typeF, setTypeF] = useState("all");
   const [statusF, setStatusF] = useState("all");
   const [onlyConfirmed, setOnlyConfirmed] = useState(false);
@@ -276,11 +283,17 @@ export default function InvestigationPage() {
     toastT.current = setTimeout(() => setToast(""), 5000);
   }, []);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (force = false) => {
+    if (!force && typeof document !== "undefined" && document.hidden) return;
     try {
-      const r = await fetch(`/api/investigations/${id}`, { cache: "no-store" });
+      const headers: Record<string, string> = {};
+      if (!force && etagRef.current) headers["if-none-match"] = etagRef.current;
+      const r = await fetch(`/api/investigations/${id}`, { cache: "no-store", headers });
+      if (r.status === 304) return;
       if (r.status === 404) throw new Error("التحقيق غير موجود (ربما حُذف)");
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const nextTag = r.headers.get("etag");
+      if (nextTag) etagRef.current = nextTag;
       setData(await r.json());
       setError("");
     } catch (e) {
@@ -294,11 +307,16 @@ export default function InvestigationPage() {
   const isEntityConfirmed = useCallback((e: EntityDTO) => isVerifiedEntity(e, verifiedThreshold), [verifiedThreshold]);
   const live = isLiveStatus(inv?.status) || inv?.status === "paused";
   useEffect(() => {
-    const t0 = setTimeout(load, 0);
-    const t = setInterval(load, live ? 2500 : 12000);
+    const t0 = setTimeout(() => void load(true), 0);
+    const t = setInterval(() => void load(false), live ? 2500 : 14000);
+    const onVis = () => {
+      if (!document.hidden) void load(false);
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       clearTimeout(t0);
       clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [load, live]);
 
@@ -328,7 +346,29 @@ export default function InvestigationPage() {
       .then((r) => r.json())
       .then((s) => !s.error && setSummary(s))
       .catch(() => {});
+    fetch(`/api/investigations/${id}/results?module=tracker_correlator`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : []))
+      .then((rows) => {
+        if (Array.isArray(rows) && rows[0]?.data && typeof rows[0].data === "object") {
+          setIntelV3(rows[0].data);
+        }
+      })
+      .catch(() => {});
   }, [tab, id, resCount, entities.length, status, verifiedThreshold]);
+
+  const liveAdmiralty = useMemo(() => {
+    const codes = new Map<string, number>();
+    let highAB12 = 0;
+    let total = 0;
+    for (const e of visible) {
+      const code = typeof (e.data as Record<string, unknown> | null)?.admiralty === "string" ? String((e.data as Record<string, unknown>).admiralty) : null;
+      if (!code || !/^[A-F][1-6]$/.test(code)) continue;
+      total++;
+      codes.set(code, (codes.get(code) ?? 0) + 1);
+      if ((code[0] === "A" || code[0] === "B") && (code[1] === "1" || code[1] === "2")) highAB12++;
+    }
+    return { total, highAB12, codes: [...codes.entries()].sort((a, b) => a[0].localeCompare(b[0])) };
+  }, [visible]);
 
   useEffect(() => {
     let alive = true;
@@ -888,6 +928,76 @@ export default function InvestigationPage() {
                       )}
                     </Card>
                   </div>
+
+                  {(liveAdmiralty.total > 0 || (intelV3?.shared_tracker_clusters?.length ?? 0) > 0 || (intelV3?.negative_findings?.length ?? 0) > 0) && (
+                    <div className="grid gap-3 md:grid-cols-2">
+                      <Card title="🎖 تقييم الموثوقية Admiralty / NATO (A–F · 1–6)">
+                        {liveAdmiralty.total === 0 ? (
+                          <div className="text-xs text-slate-500">يُحسب التقييم الثنائي تلقائياً للكيانات المكتشفة في التحقيقات الجديدة (v3).</div>
+                        ) : (
+                          <div className="space-y-2.5">
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                              <span className="adm-pill adm-a">A/B · 1/2</span>
+                              <span className="text-slate-300">مرتفع الموثوقية والمصداقية:</span>
+                              <b className="mono text-emerald-300">{liveAdmiralty.highAB12}</b>
+                              <span className="text-slate-500">/ {liveAdmiralty.total}</span>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {liveAdmiralty.codes.map(([code, n]) => {
+                                const cls = code[0] === "A" ? "adm-a" : code[0] === "B" ? "adm-b" : code[0] === "C" ? "adm-c" : "adm-d";
+                                return (
+                                  <span key={code} className={`adm-pill ${cls} gap-1.5`} title={`الرمز ${code} — ${n} كيان`}>
+                                    <span>{code}</span>
+                                    <span className="opacity-75">×{n}</span>
+                                  </span>
+                                );
+                              })}
+                            </div>
+                            <div className="text-[10px] leading-relaxed text-slate-500">
+                              المحور الأول (المصدر): A رسمي/موثوق · B شبه رسمي/أرشيف · C مسح/بحث · D مرآة. المحور الثاني (المعلومة): 1 مؤكدة بتقاطع مصادر · 2 مرجّحة · 3 ممكنة · 4 تطابق معرّف فقط.
+                            </div>
+                          </div>
+                        )}
+                      </Card>
+
+                      <Card title="🔗 ارتباط المتتبّعات · النتائج السلبية الموثّقة">
+                        <div className="space-y-2.5 text-xs">
+                          {(intelV3?.shared_tracker_clusters?.length ?? 0) > 0 ? (
+                            <div className="space-y-1.5">
+                              <div className="text-[11px] font-bold text-cyan-300">معرّفات تتبع/إعلانات مشتركة عبر عدة نطاقات:</div>
+                              {intelV3!.shared_tracker_clusters!.slice(0, 6).map((c) => (
+                                <div key={`${c.kind}-${c.id}`} className="rounded-lg border border-cyan-500/30 bg-cyan-500/8 px-2.5 py-1.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="mono text-[11px] font-bold text-cyan-200" dir="ltr">{c.id}</span>
+                                    <span className="text-[10px] text-slate-400">{c.kind} · {c.host_count} نطاقات</span>
+                                  </div>
+                                  <div className="mono mt-0.5 truncate text-[10px] text-slate-300" dir="ltr">{c.hosts.join(" · ")}</div>
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="text-[11px] text-slate-500">لا معرّفات تتبع مشتركة مكتشفة بين عدة نطاقات ({intelV3?.total_trackers_found ?? 0} معرّف مفرد مفحوص).</div>
+                          )}
+
+                          {(intelV3?.negative_findings?.length ?? 0) > 0 && (
+                            <details className="rounded-lg border border-slate-800 bg-slate-950/60 p-2">
+                              <summary className="cursor-pointer text-[11px] font-semibold text-slate-300">
+                                ∅ نتائج سلبية موثّقة ({intelV3!.negative_findings!.length} فحصاً أُجري بلا أثر)
+                              </summary>
+                              <div className="scroll-thin mt-2 max-h-40 space-y-1 overflow-y-auto text-[10px]">
+                                {intelV3!.negative_findings!.slice(0, 30).map((nf, idx) => (
+                                  <div key={`${nf.module}-${nf.target}-${idx}`} className="flex flex-wrap items-center justify-between gap-1 border-b border-slate-900 pb-1">
+                                    <span className="mono text-slate-300" dir="ltr">{nf.module}: {nf.target}</span>
+                                    <span className="text-slate-500">{nf.reason}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            </details>
+                          )}
+                        </div>
+                      </Card>
+                    </div>
+                  )}
 
                   <Card title={`✓ الحسابات المثبتة — ثقة ≥ ${verifiedThreshold}% (${confirmedPlatforms.length})`}>
                     {confirmedPlatforms.length === 0 ? (

@@ -8,6 +8,7 @@ import { decodeEntities } from "@/lib/format";
 import { dedupeCandidates, isNoiseValue, mineTextCandidates, textCandidates, urlToCandidate } from "./helpers";
 import { fail, ok, type Candidate, type ModuleDef, type ModuleOutput } from "./types";
 import { getJson, handleEntropy, hitRelevance, hostOf, http, pool } from "./util";
+import { isEngineBlocked, tripEngine } from "./search-engines";
 
 /* =============================== #2/#11 WhatsMyName (Blackbird engine) =============================== */
 
@@ -416,7 +417,12 @@ const phoneScan: ModuleDef = {
 /* =============================== #57 ddgs (نص/أخبار/صور/فيديو) + SearXNG =============================== */
 
 export async function ddgHtml(q: string, signal: AbortSignal): Promise<{ title: string; url: string; snippet: string }[]> {
+  if (await isEngineBlocked("duckduckgo")) return [];
   const r = await http(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`, { timeout: 14000, signal, trusted: true });
+  if (r.status === 202 || r.status === 403 || r.status === 429 || /anomaly-modal|Unfortunately, bots use DuckDuckGo|challenge-form/i.test(r.text.slice(0, 4000))) {
+    tripEngine("duckduckgo", `HTTP ${r.status || "challenge"}`);
+    return [];
+  }
   const $ = cheerio.load(r.text);
   const out: { title: string; url: string; snippet: string }[] = [];
   $(".result").each((_, el) => {
@@ -547,6 +553,7 @@ interface ArcticItem {
   subreddit?: string;
   created_utc?: number;
   title?: string;
+  selftext?: string;
   body?: string;
   url?: string;
   author?: string;
@@ -557,15 +564,22 @@ async function redditViaArcticShift(u: string, signal: AbortSignal, blockedStatu
   const base = "https://arctic-shift.photon-reddit.com/api";
   const q = (kind: "posts" | "comments", fields: string) =>
     getJson<{ data?: ArcticItem[]; error?: string }>(`${base}/${kind}/search?author=${encodeURIComponent(u)}&limit=100&sort=desc&fields=${fields}`, { trusted: true, timeout: 20000, signal }).catch(() => null);
-  const [posts, comments] = await Promise.all([q("posts", "subreddit,created_utc,title,url,author_fullname"), q("comments", "subreddit,created_utc,author_fullname")]);
+  // إصلاح v3: طلب selftext للمنشورات وbody للتعليقات لتعدينها فعلاً بدل العناوين فقط
+  const [posts, comments] = await Promise.all([
+    q("posts", "subreddit,created_utc,title,selftext,url,author_fullname"),
+    q("comments", "subreddit,created_utc,body,author_fullname"),
+  ]);
   if (!posts && !comments) return fail(`Reddit محجوب عن الخادم (${blockedStatus || "network"}) وتعذّر بديل Arctic Shift — مهلة/شبكة`);
-  const items = [...(posts?.data?.data ?? []), ...(comments?.data?.data ?? [])];
+  const postItems = posts?.data?.data ?? [];
+  const commentItems = comments?.data?.data ?? [];
+  const items = [...postItems, ...commentItems];
   if (!items.length) return ok({ username: u, exists: null, source: "arctic-shift", note: "لا نشاط عام مؤرشف لهذا المعرّف على Reddit (أو الحساب غير موجود)", empty: true, empty_reason: "لا نتائج على Reddit (أرشيف Arctic Shift)" });
   const subs: Record<string, number> = {};
   const hours = new Array(24).fill(0) as number[];
   let first = Infinity;
   let last = 0;
   const links = new Set<string>();
+  const urlRe = /https?:\/\/[^\s"'<>()\]\[]+/g;
   for (const d of items) {
     if (d.subreddit) subs[d.subreddit] = (subs[d.subreddit] ?? 0) + 1;
     if (d.created_utc) {
@@ -574,8 +588,17 @@ async function redditViaArcticShift(u: string, signal: AbortSignal, blockedStatu
       last = Math.max(last, d.created_utc);
     }
     if (d.url && /^https?:/.test(d.url) && !/reddit\.com|redd\.it/.test(d.url)) links.add(d.url);
+    const bodyText = `${d.selftext ?? ""}\n${d.body ?? ""}`;
+    for (const uMatch of bodyText.match(urlRe) ?? []) {
+      const clean = uMatch.replace(/[.,;:!?)'"`]+$/, "");
+      if (!/reddit\.com|redd\.it/.test(clean)) links.add(clean);
+    }
   }
   const peak = hours.indexOf(Math.max(...hours));
+  const mineBlob = [
+    ...postItems.slice(0, 80).map((p) => `${decodeEntities(p.title ?? "")}\n${decodeEntities(p.selftext ?? "").slice(0, 2000)}`),
+    ...commentItems.slice(0, 100).map((c) => decodeEntities(c.body ?? "").slice(0, 1200)),
+  ].join("\n");
   return ok(
     {
       username: u,
@@ -584,30 +607,30 @@ async function redditViaArcticShift(u: string, signal: AbortSignal, blockedStatu
       url: `https://www.reddit.com/user/${u}`,
       account_id: items.find((i) => i.author_fullname)?.author_fullname ?? null,
       items_analyzed: items.length,
-      posts: posts?.data?.data?.length ?? 0,
-      comments: comments?.data?.data?.length ?? 0,
+      posts: postItems.length,
+      comments: commentItems.length,
       top_subreddits: Object.entries(subs).sort((x, y) => y[1] - x[1]).slice(0, 15).map(([s2, n]) => ({ subreddit: s2, count: n })),
       activity_hours_utc: hours,
       peak_hour_utc: peak,
       first_activity: Number.isFinite(first) ? new Date(first * 1000).toISOString() : null,
       last_activity: last ? new Date(last * 1000).toISOString() : null,
-      external_links: Array.from(links).slice(0, 30),
-      recent_titles: (posts?.data?.data ?? []).slice(0, 10).map((p) => decodeEntities(p.title ?? "")),
+      external_links: Array.from(links).slice(0, 40),
+      recent_titles: postItems.slice(0, 12).map((p) => decodeEntities(p.title ?? "")),
+      recent_comments: commentItems.slice(0, 10).map((c) => ({ subreddit: c.subreddit, text: decodeEntities(c.body ?? "").slice(0, 240) })),
     },
     (() => {
-      // ترقية 2026-12-21: حتى مسار الأرشيف يُتفرّع منه (روابط + عناوين المنشورات)
       const cands: Candidate[] = [];
-      for (const lk of Array.from(links).slice(0, 12)) {
-        const c = urlToCandidate(lk, 46, "engage", "رابط خارجي في منشور Reddit (أرشيف)");
+      for (const lk of Array.from(links).slice(0, 20)) {
+        const c = urlToCandidate(lk, 48, "engage", "رابط خارجي في منشور/تعليق Reddit (أرشيف)");
         if (c) cands.push({ ...c, corroborated: false });
       }
       cands.push(
         ...mineTextCandidates(
-          (posts?.data?.data ?? []).slice(0, 60).map((p) => decodeEntities(p.title ?? "")).join("\n"),
-          50,
+          mineBlob,
+          52,
           "engage",
-          "عناوين منشورات Reddit (أرشيف)",
-          { platformType: "username", maxHandles: 6, skipUrls: true },
+          "نصوص منشورات وتعليقات Reddit (أرشيف)",
+          { platformType: "username", maxHandles: 10, skipUrls: true },
         ),
       );
       return dedupeCandidates(cands);

@@ -108,6 +108,20 @@ CREATE TABLE "media_cache" (
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL
 );
 
+CREATE TABLE "module_stats" (
+	"module" text PRIMARY KEY NOT NULL,
+	"runs" integer DEFAULT 0 NOT NULL,
+	"ok" integer DEFAULT 0 NOT NULL,
+	"err" integer DEFAULT 0 NOT NULL,
+	"empty" integer DEFAULT 0 NOT NULL,
+	"total_ms" bigint DEFAULT 0 NOT NULL,
+	"max_ms" integer DEFAULT 0 NOT NULL,
+	"total_cands" integer DEFAULT 0 NOT NULL,
+	"recent_ms" jsonb DEFAULT '[]'::jsonb NOT NULL,
+	"last_run_at" timestamp with time zone,
+	"updated_at" timestamp with time zone DEFAULT now() NOT NULL
+);
+
 CREATE TABLE "report_files" (
 	"id" serial PRIMARY KEY NOT NULL,
 	"investigation_id" integer NOT NULL,
@@ -184,10 +198,13 @@ CREATE UNIQUE INDEX "edges_uq" ON "edges" USING btree ("investigation_id","sourc
 CREATE INDEX "edges_inv_idx" ON "edges" USING btree ("investigation_id");
 CREATE UNIQUE INDEX "entities_inv_key_uq" ON "entities" USING btree ("investigation_id","key");
 CREATE INDEX "entities_inv_idx" ON "entities" USING btree ("investigation_id");
+CREATE INDEX "entities_inv_status_depth_idx" ON "entities" USING btree ("investigation_id","status","depth");
 CREATE INDEX "logs_inv_idx" ON "logs" USING btree ("investigation_id");
+CREATE INDEX "logs_inv_id_idx" ON "logs" USING btree ("investigation_id","id");
 CREATE UNIQUE INDEX "media_cache_inv_key_uq" ON "media_cache" USING btree ("investigation_id","key");
 CREATE INDEX "report_files_inv_idx" ON "report_files" USING btree ("investigation_id");
 CREATE INDEX "results_inv_idx" ON "results" USING btree ("investigation_id","entity_id");
+CREATE INDEX "results_inv_module_idx" ON "results" USING btree ("investigation_id","module");
 CREATE UNIQUE INDEX "users_email_uq" ON "users" USING btree ("email");
 CREATE INDEX "watch_key_idx" ON "watch_snapshots" USING btree ("key");
 
@@ -200,6 +217,7 @@ ALTER TABLE "entities" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "investigations" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "logs" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "media_cache" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "module_stats" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "report_files" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "results" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "settings" ENABLE ROW LEVEL SECURITY;

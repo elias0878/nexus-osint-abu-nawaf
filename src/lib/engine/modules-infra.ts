@@ -94,8 +94,11 @@ const domainIntel: ModuleDef = {
       });
     }
 
-    // فحص /.well-known/security.txt
-    const secTxt = await http(`https://${d}/.well-known/security.txt`, { timeout: 7000, signal: ctx.signal, maxBytes: 50_000 }).catch(() => null);
+    // فحص /.well-known/security.txt + /ads.txt لاستخراج جهات الاتصال ومعرّفات الناشرين (لربط النطاقات لاحقاً)
+    const [secTxt, adsTxt] = await Promise.all([
+      http(`https://${d}/.well-known/security.txt`, { timeout: 7000, signal: ctx.signal, maxBytes: 50_000 }).catch(() => null),
+      http(`https://${d}/ads.txt`, { timeout: 6000, signal: ctx.signal, maxBytes: 80_000 }).catch(() => null),
+    ]);
     if (secTxt?.ok && /Contact:/i.test(secTxt.text)) {
       const contacts = [...secTxt.text.matchAll(/^Contact:\s*(.+)$/gim)].map((m) => m[1].trim());
       data.security_txt = { contacts: contacts.slice(0, 8) };
@@ -103,6 +106,17 @@ const domainIntel: ModuleDef = {
         for (const em of extractEmails(c)) {
           cands.push({ type: "email", value: em, relation: "جهة اتصال في security.txt", confidence: 68, origin: "infra" });
         }
+      }
+    }
+    if (adsTxt?.ok && /pub-\d{10,20}|DIRECT|RESELLER/i.test(adsTxt.text)) {
+      const pubIds = [...new Set([...adsTxt.text.matchAll(/\b((?:ca-)?pub-\d{10,20})\b/gi)].map((m) => m[1].toLowerCase()))];
+      const directSellers = adsTxt.text
+        .split(/\r?\n/)
+        .filter((l) => /,\s*DIRECT\b/i.test(l) && !l.trim().startsWith("#"))
+        .slice(0, 12)
+        .map((l) => l.trim().slice(0, 100));
+      if (pubIds.length || directSellers.length) {
+        data.ads_txt = { publisher_ids: pubIds.slice(0, 15), direct_sellers: directSellers };
       }
     }
 

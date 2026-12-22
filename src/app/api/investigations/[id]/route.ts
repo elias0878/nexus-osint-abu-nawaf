@@ -18,15 +18,33 @@ type Ctx = { params: Promise<{ id: string }> };
 
 /** سقف السجل الحيّ في الواجهة (P-05: الأرشيف الكامل عبر /logs?format=ndjson) */
 const LIVE_LOGS = 400;
+const LIVE_RESULTS = 1500;
 
-export async function GET(_req: Request, { params }: Ctx) {
+export async function GET(req: Request, { params }: Ctx) {
   await ensureRecovery();
-  // serverless: الاستطلاع نفسه يستكمل التحقيق إن انتهت ميزانية الاستدعاء السابق (العقد يمنع التكرار)
-  await kickIfStale(Number((await params).id)).catch(() => false);
   const id = Number((await params).id);
   if (!Number.isInteger(id)) return NextResponse.json({ error: "معرّف غير صالح" }, { status: 400 });
+  // serverless: الاستطلاع نفسه يستكمل التحقيق إن انتهت ميزانية الاستدعاء السابق (العقد يمنع التكرار)
+  const kicked = await kickIfStale(id).catch(() => false);
   const inv = await db.select().from(investigations).where(eq(investigations.id, id)).limit(1);
   if (!inv.length) return NextResponse.json({ error: "غير موجود" }, { status: 404 });
+
+  const live = isLive(id);
+  // فحص ETag سريع لتقليل استهلاك قاعدة البيانات والشبكة عند الاستطلاع المتكرر (HTTP 304)
+  const stampRows = await db.execute(sql`
+    SELECT
+      (SELECT COALESCE(max(id), 0)::int FROM results WHERE investigation_id = ${id}) AS max_res,
+      (SELECT count(*)::int FROM results WHERE investigation_id = ${id}) AS res_total,
+      (SELECT count(*)::int FROM entities WHERE investigation_id = ${id}) AS ent_total,
+      (SELECT COALESCE(max(id), 0)::int FROM logs WHERE investigation_id = ${id}) AS max_log,
+      (SELECT count(*)::int FROM approvals WHERE investigation_id = ${id} AND status = 'pending') AS app_pending
+  `);
+  const st = (stampRows.rows[0] ?? {}) as { max_res?: number; res_total?: number; ent_total?: number; max_log?: number; app_pending?: number };
+  const etag = `W/"inv-${id}-${inv[0].status}-${inv[0].updatedAt?.getTime?.() ?? 0}-${st.ent_total ?? 0}-${st.max_res ?? 0}-${st.res_total ?? 0}-${st.max_log ?? 0}-${st.app_pending ?? 0}-${live ? 1 : 0}"`;
+  if (!kicked && inv[0].status !== "running" && req.headers.get("if-none-match") === etag) {
+    return new NextResponse(null, { status: 304, headers: { ETag: etag, "Cache-Control": "no-cache" } });
+  }
+
   const [ents, eds, res, lg, logTotal, pendingApprovals] = await Promise.all([
     db.select().from(entities).where(eq(entities.investigationId, id)).orderBy(asc(entities.id)),
     db.select({ id: edges.id, source: edges.source, target: edges.target, relation: edges.relation, module: edges.module }).from(edges).where(eq(edges.investigationId, id)),
@@ -34,7 +52,8 @@ export async function GET(_req: Request, { params }: Ctx) {
       .select({ id: results.id, entityId: results.entityId, module: results.module, engine: results.engine, ok: results.ok, durationMs: results.durationMs, createdAt: results.createdAt, error: results.error, errorKind: results.errorKind, retries: results.retries })
       .from(results)
       .where(eq(results.investigationId, id))
-      .orderBy(desc(results.id)),
+      .orderBy(desc(results.id))
+      .limit(LIVE_RESULTS),
     db.select({ id: logs.id, level: logs.level, message: logs.message, unit: logs.unit, createdAt: logs.createdAt }).from(logs).where(eq(logs.investigationId, id)).orderBy(desc(logs.id)).limit(LIVE_LOGS),
     db.select({ c: sql<number>`count(*)::int` }).from(logs).where(eq(logs.investigationId, id)),
     db.select().from(approvals).where(and(eq(approvals.investigationId, id), eq(approvals.status, "pending"))).orderBy(desc(approvals.id)),
@@ -51,26 +70,29 @@ export async function GET(_req: Request, { params }: Ctx) {
     genPerMin: r.genPerMin,
     consPerMin: r.consPerMin,
   });
-  return NextResponse.json({
-    investigation: { ...inv[0], live: isLive(id) },
-    entities: ents.map(({ key: _key, ...e }) => {
-      void _key;
-      return e;
-    }),
-    edges: eds,
-    results: res.slice(0, 1500),
-    resultsTotal: res.length,
-    logs: lg.reverse(),
-    logsTotal: logTotal[0]?.c ?? 0,
-    // P-17: الأرقام من مصدر واحد
-    counts,
-    // P-01: العمق الفعلي/المتبقي
-    depth: { configured: opts.maxDepth, reached: counts.maxDepthReached, remaining: Math.max(0, opts.maxDepth - counts.maxDepthReached) },
-    progress,
-    modules: computeModuleHealth(res),
-    kpis: computeKpis(inv[0], ents, res, opts.verifiedThreshold),
-    approvals: pendingApprovals,
-  });
+  return NextResponse.json(
+    {
+      investigation: { ...inv[0], live },
+      entities: ents.map(({ key: _key, ...e }) => {
+        void _key;
+        return e;
+      }),
+      edges: eds,
+      results: res,
+      resultsTotal: Number(st.res_total ?? res.length),
+      logs: lg.reverse(),
+      logsTotal: logTotal[0]?.c ?? 0,
+      // P-17: الأرقام من مصدر واحد
+      counts,
+      // P-01: العمق الفعلي/المتبقي
+      depth: { configured: opts.maxDepth, reached: counts.maxDepthReached, remaining: Math.max(0, opts.maxDepth - counts.maxDepthReached) },
+      progress,
+      modules: computeModuleHealth(res),
+      kpis: computeKpis(inv[0], ents, res, opts.verifiedThreshold),
+      approvals: pendingApprovals,
+    },
+    { headers: { ETag: etag, "Cache-Control": "no-cache" } },
+  );
 }
 
 export async function POST(req: Request, { params }: Ctx) {

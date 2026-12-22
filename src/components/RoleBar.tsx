@@ -1,23 +1,34 @@
 "use client";
 // شريط التنقل + قائمة الحساب (المستخدم المسجّل ودوره الفعلي من الجلسة) + عدّاد طابور الموافقات
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { logout, useMe } from "@/lib/client";
 
 export default function RoleBar() {
   const me = useMe();
+  const pathname = usePathname();
   const [pending, setPending] = useState(0);
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const f = () =>
+    const f = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
       fetch("/api/approvals?status=pending", { cache: "no-store" })
         .then((r) => (r.ok ? r.json() : []))
         .then((d) => Array.isArray(d) && setPending(d.length))
         .catch(() => {});
+    };
     f();
-    const t = setInterval(f, 8000);
-    return () => clearInterval(t);
+    const t = setInterval(f, 15000);
+    const onVis = () => {
+      if (!document.hidden) f();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, []);
   useEffect(() => {
     const h = (e: MouseEvent) => {
@@ -28,20 +39,26 @@ export default function RoleBar() {
   }, []);
   const canUsers = Boolean(me?.caps.includes("manage_users"));
   const initials = (me?.name || me?.email || "?").trim().slice(0, 1).toUpperCase();
+  const navCls = (href: string, activeTone = "border-cyan-400/70 bg-cyan-500/12 text-cyan-200") =>
+    `rounded-lg border px-2.5 py-1.5 transition-colors ${
+      pathname === href || (href !== "/" && pathname?.startsWith(href))
+        ? activeTone
+        : "border-slate-700/80 bg-slate-900/45 text-slate-200 hover:border-cyan-400/60 hover:bg-slate-800/70"
+    }`;
   return (
     <div className="flex flex-wrap items-center gap-1.5 text-xs">
-      <Link href="/dashboard" className="rounded-lg border border-slate-700 px-2.5 py-1.5 hover:border-cyan-400" title="لوحة الأداء ومؤشرات القيادة">📊 اللوحة</Link>
-      <Link href="/catalog" className="rounded-lg border border-slate-700 px-2.5 py-1.5 hover:border-cyan-400" title="كتالوج الأدوات بلا API (110)">🧰 الكتالوج</Link>
-      <Link href="/tools" className="rounded-lg border border-slate-700 px-2.5 py-1.5 hover:border-cyan-400" title="الأدوات الداخلية: تثبيت · إعادة تثبيت · اختبار · تحقّق">🛠 الأدوات</Link>
-      <Link href="/approvals" className={`relative rounded-lg border px-2.5 py-1.5 ${pending ? "border-amber-500/70 text-amber-300" : "border-slate-700 hover:border-cyan-400"}`} title="طابور الموافقات">
-        ✅ الموافقات{pending ? <span className="mono mr-1 rounded bg-amber-500 px-1 text-[10px] font-black text-slate-950">{pending}</span> : null}
+      <Link href="/dashboard" className={navCls("/dashboard")} title="لوحة الأداء ومؤشرات القيادة">📊 اللوحة</Link>
+      <Link href="/catalog" className={navCls("/catalog")} title="كتالوج الأدوات بلا API (110)">🧰 الكتالوج</Link>
+      <Link href="/tools" className={navCls("/tools")} title="الأدوات الداخلية: تثبيت · إعادة تثبيت · اختبار · تحقّق">🛠 الأدوات</Link>
+      <Link href="/approvals" className={`relative ${pending ? "rounded-lg border border-amber-500/70 bg-amber-500/10 px-2.5 py-1.5 text-amber-200 transition-colors hover:bg-amber-500/20" : navCls("/approvals")}`} title="طابور الموافقات">
+        ✅ الموافقات{pending ? <span className="mono mr-1 rounded bg-amber-400 px-1 text-[10px] font-black text-slate-950">{pending}</span> : null}
       </Link>
       {canUsers && (
-        <Link href="/admin/users" className="rounded-lg border border-violet-700/60 bg-violet-500/10 px-2.5 py-1.5 text-violet-200 hover:border-violet-400" title="إدارة المستخدمين والصلاحيات">
+        <Link href="/admin/users" className={navCls("/admin/users", "border-violet-400/80 bg-violet-500/20 text-violet-100")} title="إدارة المستخدمين والصلاحيات">
           👥 المستخدمون
         </Link>
       )}
-      <Link href="/help" className="rounded-lg border border-slate-700 px-2.5 py-1.5 hover:border-cyan-400" title="الدليل المضمّن وRunbooks وRACI">❓ الدليل</Link>
+      <Link href="/help" className={navCls("/help")} title="الدليل المضمّن وRunbooks وRACI">❓ الدليل</Link>
       <span className="mx-1 h-5 w-px bg-slate-800" />
       <div ref={ref} className="relative">
         <button onClick={() => setOpen((v) => !v)} className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900/60 px-2 py-1 hover:border-cyan-400" title="حسابي">

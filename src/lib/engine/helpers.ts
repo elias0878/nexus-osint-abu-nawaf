@@ -9,6 +9,7 @@ import {
   extractPhones,
   extractUrls,
   hostOf,
+  normAr,
 } from "./util";
 
 const SHORTENERS = /^(t\.co|bit\.ly|goo\.gl|tinyurl\.com|ow\.ly|buff\.ly|lnkd\.in|is\.gd|cutt\.ly|rb\.gy|shorturl\.at|rebrand\.ly|tiny\.cc|bl\.ink)$/i;
@@ -239,7 +240,7 @@ export function mineTextCandidates(
   if (opts.platformType) {
     const seen = new Set(out.map((c) => `${c.type}:${String(c.value).toLowerCase()}`));
     const conf = Math.max(34, base - 16);
-    for (const m of mentionCandidates(text, opts.platformType, conf, `${relation} — حساب مذكور`).slice(0, opts.maxHandles ?? 8)) {
+    for (const m of mentionCandidates(text, opts.platformType, conf, `${relation} — حساب مذكور`).slice(0, opts.maxHandles ?? 15)) {
       const k = `${m.type}:${String(m.value).toLowerCase()}`;
       if (!seen.has(k)) {
         seen.add(k);
@@ -324,9 +325,14 @@ export function isoDate(d?: string | number | null): string | null {
 
 /* ----------------------------- التحقق المتقاطع مع الهوية المرجعية (Anchor Corroboration) ----------------------------- */
 
-const normStr = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+const normStr = (s: string) => normAr(s).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 export function bioRareTokens(bio: string): string[] {
-  const stop = new Set(["the", "and", "for", "with", "from", "that", "this", "have", "are", "was", "not", "you", "your", "all", "can", "out", "about", "more", "my", "me", "in", "on", "at", "to", "of", "is", "it", "software", "engineer", "developer", "student", "founder", "creator", "building", "working", "love", "life", "world", "official", "account", "follow", "views", "own"]);
+  const stop = new Set([
+    "the", "and", "for", "with", "from", "that", "this", "have", "are", "was", "not", "you", "your", "all", "can", "out", "about", "more", "my", "me", "in", "on", "at", "to", "of", "is", "it",
+    "software", "engineer", "developer", "student", "founder", "creator", "building", "working", "love", "life", "world", "official", "account", "follow", "views", "own",
+    "في", "من", "الي", "علي", "عن", "مع", "هذا", "هذه", "الذي", "التي", "انا", "نحن", "هو", "هي", "كان", "لا", "ما", "كل", "بين", "حتي", "عند", "غير", "بعض", "ذلك", "هنا", "هناك",
+    "حساب", "رسمي", "للتواصل", "تابع", "متابعه", "قناه", "صفحه", "شخصي", "مهندس", "مطور", "موسس", "صانع", "محتوي", "مرحبا",
+  ]);
   return normStr(bio)
     .split(" ")
     .filter((w) => w.length >= 4 && !stop.has(w) && !/^\d+$/.test(w));
@@ -481,7 +487,16 @@ export function isNoiseValue(type: string, value: string): string | null {
  */
 export function activityProfile(dates: (string | number | Date | null | undefined)[]) {
   const ts = dates
-    .map((d) => (d instanceof Date ? d : d == null || d === "" ? null : new Date(typeof d === "string" && /^\d+$/.test(d) ? Number(d) : d)))
+    .map((d) => {
+      if (d instanceof Date) return d;
+      if (d == null || d === "") return null;
+      if (typeof d === "number") return new Date(d < 1e12 ? d * 1000 : d);
+      if (/^\d+$/.test(d)) {
+        const n = Number(d);
+        return new Date(n < 1e12 ? n * 1000 : n);
+      }
+      return new Date(d);
+    })
     .filter((d): d is Date => Boolean(d) && !Number.isNaN((d as Date).getTime()) && (d as Date).getFullYear() > 2005)
     .sort((a, b) => a.getTime() - b.getTime());
   if (!ts.length) return null;

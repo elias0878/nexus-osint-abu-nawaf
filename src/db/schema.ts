@@ -61,6 +61,7 @@ export const entities = pgTable(
   (t) => [
     uniqueIndex("entities_inv_key_uq").on(t.investigationId, t.key),
     index("entities_inv_idx").on(t.investigationId),
+    index("entities_inv_status_depth_idx").on(t.investigationId, t.status, t.depth),
   ],
 );
 
@@ -102,7 +103,10 @@ export const results = pgTable(
     retries: integer("retries").notNull().default(0),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index("results_inv_idx").on(t.investigationId, t.entityId)],
+  (t) => [
+    index("results_inv_idx").on(t.investigationId, t.entityId),
+    index("results_inv_module_idx").on(t.investigationId, t.module),
+  ],
 );
 
 export const logs = pgTable(
@@ -118,7 +122,10 @@ export const logs = pgTable(
     unit: text("unit"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index("logs_inv_idx").on(t.investigationId)],
+  (t) => [
+    index("logs_inv_idx").on(t.investigationId),
+    index("logs_inv_id_idx").on(t.investigationId, t.id),
+  ],
 );
 
 export const settings = pgTable("settings", {

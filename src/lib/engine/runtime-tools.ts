@@ -146,7 +146,7 @@ const PERL_MARK = path.join(RT_ROOT, "perl", "bin", "perl");
 async function ensurePerl(log: (s: string) => void): Promise<string> {
   if (fs.existsSync(PERL_MARK)) return PERL_MARK;
   for (const c of ["/usr/bin/perl", "/usr/local/bin/perl", "perl"]) {
-    if (c.includes("/") ? fs.existsSync(c) : true) {
+    if (c.includes("/") ? fs.existsSync(/*turbopackIgnore: true*/ c) : true) {
       const r = await runStream(c, ["-v"], { timeoutMs: 10_000 });
       if (r.code === 0 && /perl/i.test(r.out)) {
         log(`✓ perl النظامي متاح (${c})`);
@@ -277,7 +277,7 @@ export async function probeTool(
     if (alt) binPath = alt;
   }
   // استئناف تلقائي: الأداة مسجّلة لكن ملفها غير موجود في هذه النسخة
-  if (!binPath && info && !fs.existsSync(info.path ?? "") && log) {
+  if (!binPath && info && !fs.existsSync(/*turbopackIgnore: true*/ info.path ?? "") && log) {
     log("↻ البيئة غير موجودة في هذه النسخة — إعادة استئناف التثبيت تلقائياً…");
     const r = await install(t, true, log);
     state[t.bin] = { role: info.role, at: Date.now(), version: r.version, path: r.path };

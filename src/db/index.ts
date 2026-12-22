@@ -2,22 +2,20 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
 
 const databaseUrl = process.env.DATABASE_URL;
-
-if (!databaseUrl) {
-  throw new Error("DATABASE_URL is required");
-}
+export const hasDatabaseUrl = Boolean(databaseUrl);
 
 const globalForDb = globalThis as typeof globalThis & {
   __arenaNextJsPostgresqlPool?: Pool;
 };
 
-const isLocal = /@(127\.0\.0\.1|localhost)[:/]/.test(databaseUrl);
+const isLocal = !databaseUrl || /@(127\.0\.0\.1|localhost)[:/]/.test(databaseUrl);
 const serverless = Boolean(process.env.VERCEL);
 
 export const pool =
   globalForDb.__arenaNextJsPostgresqlPool ??
   new Pool({
-    connectionString: databaseUrl,
+    // لا نُسقط مرحلة البناء (next build) إذا لم تُربط DATABASE_URL بعد؛ سيفشل الاتصال برسالة واضحة وقت الطلب.
+    connectionString: databaseUrl || "postgresql://unconfigured:unconfigured@127.0.0.1:1/nexus_unconfigured",
     // Supabase/السحابة: SSL إلزامي · serverless: مسبح صغير خلف Supavisor (وضع المعاملات 6543)
     ssl: isLocal ? undefined : { rejectUnauthorized: false },
     max: serverless ? 5 : 15,

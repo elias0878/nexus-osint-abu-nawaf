@@ -24,6 +24,7 @@ import {
   isGenericName,
   isValidExtractedEmail,
   looksLikeRealName,
+  normAr,
   parseSshKeys,
   safeStr,
   type SshKeyInfo,
@@ -465,13 +466,20 @@ const telegramOsint: ModuleDef = {
     const subscribers = subMatch ? Number(subMatch[1]) : null;
 
     const messages: { id: string; text: string; at?: string; views?: string; forwardedFrom?: string; links: string[]; photo?: string }[] = [];
+    const seenPostIds = new Set<string>();
     const forwardedHandles = new Map<string, number>();
 
-    if (streamRes?.ok && streamRes.text.includes("tgme_widget_message")) {
-      const $s = cheerio.load(streamRes.text);
+    const parseTgStream = (html: string): string | null => {
+      let oldestNum: number | null = null;
+      const $s = cheerio.load(html);
       $s(".tgme_widget_message_wrap").each((_, el) => {
         const msg = $s(el).find(".tgme_widget_message");
         const postId = msg.attr("data-post") || "";
+        if (!postId || seenPostIds.has(postId)) return;
+        seenPostIds.add(postId);
+        const postNum = Number(postId.split("/")[1]);
+        if (Number.isFinite(postNum) && (oldestNum === null || postNum < oldestNum)) oldestNum = postNum;
+        // إصلاح v3: الاحتفاظ بنص المنشور حتى 2000 حرف للتعدين الكامل (لا يقتطع الروابط/الهواتف بآخر المنشور)
         const text = msg.find(".tgme_widget_message_text").text().trim();
         const at = msg.find("time").attr("datetime");
         const views = msg.find(".tgme_widget_message_views").text().trim();
@@ -487,8 +495,30 @@ const telegramOsint: ModuleDef = {
           .map((__, a) => $s(a).attr("href") ?? "")
           .get()
           .filter((u) => /^https?:\/\//i.test(u));
-        messages.push({ id: postId, text: text.slice(0, 400), at, views, forwardedFrom: fwdHandle, links, photo });
+        messages.push({ id: postId, text: text.slice(0, 2000), at, views, forwardedFrom: fwdHandle, links, photo });
       });
+      return oldestNum !== null && oldestNum > 1 ? String(oldestNum) : null;
+    };
+
+    if (streamRes?.ok && streamRes.text.includes("tgme_widget_message")) {
+      let cursor = parseTgStream(streamRes.text);
+      // ترقية v3: تصفح تاريخ القناة للخلف عبر ?before= حتى 3 صفحات (5 في الوضع العميق)
+      const maxPages = ctx.opts.maxDepth >= 2 ? 5 : 3;
+      let pagesFetched = 1;
+      while (cursor && pagesFetched < maxPages && !ctx.signal.aborted) {
+        const nextRes = await http(`https://t.me/s/${encodeURIComponent(h)}?before=${encodeURIComponent(cursor)}`, {
+          timeout: 12000,
+          signal: ctx.signal,
+          trusted: true,
+          maxBytes: 1_500_000,
+        }).catch(() => null);
+        if (!nextRes?.ok || !nextRes.text.includes("tgme_widget_message")) break;
+        const prevCount = messages.length;
+        const nextCursor = parseTgStream(nextRes.text);
+        pagesFetched++;
+        if (messages.length === prevCount || nextCursor === cursor) break;
+        cursor = nextCursor;
+      }
     }
 
     const avatarDhash = avatar.startsWith("http") ? await fetchAvatarDhash(avatar, ctx.signal) : null;
@@ -558,7 +588,7 @@ const telegramOsint: ModuleDef = {
         public_stream_available: messages.length > 0,
         sampled_messages: messages.length,
         forwarded_sources: [...forwardedHandles.entries()].map(([handle, count]) => ({ handle, count })),
-        latest_messages: messages.slice(-40).reverse().map((m) => ({ ...m, url: `https://t.me/${m.id}` })),
+        latest_messages: messages.slice(0, 60).map((m) => ({ ...m, text: m.text.slice(0, 600), url: `https://t.me/${m.id}` })),
         activity: activityProfile(messages.map((m) => m.at)),
         corroborated: allow,
       },
@@ -653,7 +683,7 @@ const youtubeOsint: ModuleDef = {
           views,
           url: `https://www.youtube.com/watch?v=${vid}`,
           thumb: vid ? `https://i.ytimg.com/vi/${vid}/hqdefault.jpg` : undefined,
-          desc: vd ? vd.slice(0, 600) : undefined,
+          desc: vd ? vd.slice(0, 2000) : undefined,
         });
       });
     }
@@ -763,7 +793,7 @@ const blueskyOsint: ModuleDef = {
             replyCount?: number;
           };
         }[];
-      }>(`https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(actor)}&limit=25`, {
+      }>(`https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(actor)}&limit=100`, {
         signal: ctx.signal,
         trusted: true,
       }).catch(() => null),
@@ -1208,6 +1238,112 @@ const cryptoOsint: ModuleDef = {
       );
     }
 
+    // 1.5 TRON (TRX / TRC-20 USDT — شائع جداً في المنطقة العربية!)
+    if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(val)) {
+      const tronRes = await getJson<{
+        balance?: number;
+        totalTransactionCount?: number;
+        date_created?: number;
+        latest_operation_time?: number;
+        trc20token_balances?: { tokenAbbr?: string; tokenName?: string; balance?: string; tokenDecimal?: number }[];
+      }>(`https://apilist.tronscanapi.com/api/accountv2?address=${encodeURIComponent(val)}`, {
+        signal: ctx.signal,
+        trusted: true,
+        timeout: 12000,
+      }).catch(() => null);
+      const td = tronRes?.data;
+      if (!td) return fail("تعذّر جلب بيانات عنوان TRON من TronScan", { address: val, chain: "tron" });
+      const trxBal = Number(td.balance ?? 0) / 1e6;
+      const trc20 = (td.trc20token_balances ?? []).slice(0, 12).map((t) => ({
+        symbol: t.tokenAbbr,
+        name: t.tokenName,
+        amount: +(Number(t.balance ?? 0) / 10 ** Number(t.tokenDecimal ?? 6)).toFixed(4),
+      }));
+      const usdt = trc20.find((t) => t.symbol === "USDT")?.amount ?? 0;
+      return ok(
+        {
+          chain: "tron",
+          address: val,
+          trx_balance: +trxBal.toFixed(6),
+          usdt_trc20_balance: usdt,
+          trc20_tokens: trc20,
+          transactions_count: Number(td.totalTransactionCount ?? 0),
+          created_at: td.date_created ? new Date(td.date_created).toISOString() : null,
+          latest_tx_at: td.latest_operation_time ? new Date(td.latest_operation_time).toISOString() : null,
+          explorer: `https://tronscan.org/#/address/${val}`,
+        },
+        [],
+        { engine: "tronscan", entityPatch: { label: `TRON: ${trxBal.toFixed(2)} TRX${usdt ? ` · ${usdt.toFixed(2)} USDT` : ""}` } },
+      );
+    }
+
+    // 1.6 TON (Telegram Open Network — شائع مع قنوات وبوتات تيليجرام)
+    if (/^(?:UQ|EQ)[A-Za-z0-9_-]{46}$/.test(val)) {
+      const tonRes = await getJson<{ balance?: number; status?: string; last_activity?: number; name?: string; interfaces?: string[] }>(
+        `https://tonapi.io/v2/accounts/${encodeURIComponent(val)}`,
+        { signal: ctx.signal, trusted: true, timeout: 12000 },
+      ).catch(() => null);
+      const t = tonRes?.data;
+      if (!t) return fail("تعذّر جلب بيانات محفظة TON", { address: val, chain: "ton" });
+      const tonBal = Number(t.balance ?? 0) / 1e9;
+      return ok(
+        {
+          chain: "ton",
+          address: val,
+          ton_balance: +tonBal.toFixed(6),
+          status: t.status ?? null,
+          name: t.name ?? null,
+          interfaces: t.interfaces ?? [],
+          last_activity: t.last_activity ? new Date(t.last_activity * 1000).toISOString() : null,
+          explorer: `https://tonviewer.com/${val}`,
+        },
+        [],
+        { engine: "tonapi", entityPatch: { label: `TON: ${tonBal.toFixed(3)} TON${t.name ? ` (${t.name})` : ""}` } },
+      );
+    }
+
+    // 1.7 Solana (base58 length 32..44 not matching Bitcoin prefixes 1/3/bc1)
+    if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(val) && !/^(bc1|[13][a-km-zA-HJ-NP-Z1-9]{25,34}$)/.test(val)) {
+      const rpcRes = await http("https://api.mainnet-beta.solana.com", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: [val] }),
+        trusted: true,
+        timeout: 10000,
+        signal: ctx.signal,
+      }).catch(() => null);
+      const sigRes = await http("https://api.mainnet-beta.solana.com", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "getSignaturesForAddress", params: [val, { limit: 5 }] }),
+        trusted: true,
+        timeout: 10000,
+        signal: ctx.signal,
+      }).catch(() => null);
+      if (!rpcRes?.ok) return fail("تعذّر جلب بيانات عنوان Solana", { address: val, chain: "solana" });
+      try {
+        const balJson = JSON.parse(rpcRes.text) as { result?: { value?: number } };
+        const sigJson = sigRes?.ok ? (JSON.parse(sigRes.text) as { result?: { signature?: string; blockTime?: number }[] }) : null;
+        const solBal = Number(balJson.result?.value ?? 0) / 1e9;
+        const sigs = sigJson?.result ?? [];
+        return ok(
+          {
+            chain: "solana",
+            address: val,
+            sol_balance: +solBal.toFixed(6),
+            recent_signatures_count: sigs.length,
+            latest_tx_at: sigs[0]?.blockTime ? new Date(sigs[0].blockTime * 1000).toISOString() : null,
+            sample_transactions: sigs.map((s) => ({ signature: s.signature, at: s.blockTime ? new Date(s.blockTime * 1000).toISOString() : null })),
+            explorer: `https://solscan.io/account/${val}`,
+          },
+          [],
+          { engine: "solana-rpc", entityPatch: { label: `SOL: ${solBal.toFixed(4)} SOL` } },
+        );
+      } catch {
+        return fail("تعذّر تحليل استجابة Solana", { address: val, chain: "solana" });
+      }
+    }
+
     // 2. Bitcoin (Mempool.space + Blockchain.info)
     const [mempool, rawAddr] = await Promise.all([
       getJson<{
@@ -1313,13 +1449,20 @@ const personOsint: ModuleDef = {
       }
     }
 
-    // 2. Wikidata Verified Official Accounts (للشخصيات العامة والمعروفة — بشرط تطابق الاسم أو أحد المعرّفات المؤكدة!)
-    const wdSearch = await getJson<{ search?: { id: string; label?: string; description?: string }[] }>(
-      `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(fullName)}&language=en&format=json&limit=3`,
-      { signal: ctx.signal, trusted: true, timeout: 9000 },
-    ).catch(() => null);
-
-    const topWd = (wdSearch?.data?.search ?? []).find((s) => s.label?.toLowerCase() === fullName.toLowerCase());
+    // 2. Wikidata Verified Official Accounts — يدعم العربية والإنجليزية معاً!
+    const hasAr = /[\u0600-\u06FF]/.test(fullName);
+    const wdLangs = hasAr ? ["ar", "en"] : ["en", "ar"];
+    const wdSearches = await Promise.all(
+      wdLangs.map((lg) =>
+        getJson<{ search?: { id: string; label?: string; description?: string; match?: { text?: string } }[] }>(
+          `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(fullName)}&language=${lg}&uselang=${lg}&format=json&limit=5`,
+          { signal: ctx.signal, trusted: true, timeout: 9000 },
+        ).catch(() => null),
+      ),
+    );
+    const wdAll = wdSearches.flatMap((s) => s?.data?.search ?? []);
+    const fnNorm = normAr(fullName);
+    const topWd = wdAll.find((s) => normAr(s.label ?? "") === fnNorm || normAr(s.match?.text ?? "") === fnNorm);
     if (topWd) {
       const entRes = await getJson<{
         entities?: Record<

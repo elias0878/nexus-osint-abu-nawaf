@@ -5,6 +5,8 @@ import { http, type HttpOpts } from "./util";
 
 export const GEO_BLOCKED_HOSTS = new Set(["search.yahoo.co.jp"]);
 const EEA_BLOCK_RE = /欧州経済領域|European Economic Area|（EEA）/;
+const EEA_REGIONS = /^(fra1|ams1|cdg1|dub1|lhr1|arn1|bru1)/i;
+const geoDirectBlocked = new Map<string, number>();
 
 export async function geoHttp(url: string, o: HttpOpts = {}): Promise<{ status: number; text: string; url: string; via: "direct" | "reader" }> {
   let host = "";
@@ -13,11 +15,13 @@ export async function geoHttp(url: string, o: HttpOpts = {}): Promise<{ status: 
   } catch {
     /* */
   }
-  const r = await http(url, o).catch(() => null);
+  const knownBlocked = GEO_BLOCKED_HOSTS.has(host) && (EEA_REGIONS.test(process.env.VERCEL_REGION ?? "") || (geoDirectBlocked.get(host) ?? 0) > Date.now());
+  const r = knownBlocked ? null : await http(url, o).catch(() => null);
   if (r && !(r.status === 403 || r.status === 451 || (r.status === 200 && EEA_BLOCK_RE.test(r.text.slice(0, 3000)) && GEO_BLOCKED_HOSTS.has(host)))) {
     return { status: r.status, text: r.text, url: r.url, via: "direct" };
   }
   if (!GEO_BLOCKED_HOSTS.has(host)) return { status: r?.status ?? 0, text: r?.text ?? "", url: r?.url ?? url, via: "direct" };
+  geoDirectBlocked.set(host, Date.now() + 6 * 3600_000);
   const isApi = /\/api\//.test(url);
   const rr = await http(`https://r.jina.ai/${url}`, {
     timeout: Math.max(20000, o.timeout ?? 0),

@@ -70,8 +70,13 @@ export default function LoginPage() {
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src="/brand/nexus-logo.svg" alt="NEXUS OSINT" className="h-16 w-16" />
         </div>
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6 shadow-2xl backdrop-blur">
-          <h1 className="text-center text-xl font-black text-slate-100">NEXUS OSINT</h1>
+        <div className="nexus-glass rounded-2xl p-6 sm:p-7">
+          <div className="mb-2 flex items-center justify-center gap-2">
+            <h1 className="text-center text-2xl font-black tracking-tight text-slate-100">
+              <span className="bg-gradient-to-l from-cyan-300 to-violet-400 bg-clip-text text-transparent">NEXUS</span> OSINT
+            </h1>
+            <span className="mono rounded-full border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-bold text-cyan-300">v3</span>
+          </div>
           <p className="mt-1 text-center text-xs text-slate-400">فريق ابونواف — قسم الاستخبارات مفتوحة المصدر OSINT</p>
           <p className="mb-5 text-center text-[11px] text-cyan-400/80" dir="ltr">ant.gav.ac</p>
           <Suspense fallback={null}>

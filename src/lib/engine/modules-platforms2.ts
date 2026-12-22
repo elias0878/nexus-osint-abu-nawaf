@@ -462,20 +462,61 @@ async function fetchSnap(h: string, signal: AbortSignal) {
   const r = await http(`https://www.snapchat.com/add/${encodeURIComponent(h)}`, { timeout: 14000, signal, trusted: true, maxBytes: 2_500_000, headers: { "user-agent": UA, "accept-language": "en-US,en;q=0.9" } }).catch(() => null);
   if (!r) return { status: 0, pub: null as SnapPublic | null, info: null as SnapUserInfo | null, meta: null as Record<string, unknown> | null };
   const m = r.text.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
-  if (!m) return { status: r.status, pub: null, info: null, meta: null };
-  try {
-    const pp = JSON.parse(m[1])?.props?.pageProps ?? {};
-    const up = pp.userProfile ?? {};
+  if (m) {
+    try {
+      const pp = JSON.parse(m[1])?.props?.pageProps ?? {};
+      const up = pp.userProfile ?? {};
+      return {
+        status: r.status,
+        pp,
+        pub: (up.publicProfileInfo as SnapPublic) ?? null,
+        info: (up.userInfo as SnapUserInfo) ?? null,
+        meta: { spotlight: Array.isArray(pp.spotlightHighlights) ? pp.spotlightHighlights.length : 0, highlights: Array.isArray(pp.curatedHighlights) ? pp.curatedHighlights.length : 0, lenses: Array.isArray(pp.lenses) ? pp.lenses.length : 0, story: Boolean(pp.story?.snapList?.length) },
+      };
+    } catch {
+      /* fallback to RSC / OG below */
+    }
+  }
+  // ترقية v3: بديل App Router RSC (self.__next_f.push) + OpenGraph عندما يغيب __NEXT_DATA__
+  const chunks = [...r.text.matchAll(/self\.__next_f\.push\(\[\d+,\s*(".*?")\]\)/g)].map((x) => {
+    try {
+      return JSON.parse(x[1]) as string;
+    } catch {
+      return "";
+    }
+  });
+  const rscBlob = chunks.join("");
+  const profileHit = rscBlob.match(/"userProfile"\s*:\s*(\{[\s\S]*?"(?:publicProfileInfo|userInfo)"[\s\S]{0,6000}?\})\s*(?:,\s*"(?:story|spotlight|curated|lenses)|\}\s*\])/);
+  if (profileHit) {
+    try {
+      const parsed = JSON.parse(profileHit[1]) as { publicProfileInfo?: SnapPublic; userInfo?: SnapUserInfo };
+      if (parsed.publicProfileInfo || parsed.userInfo) {
+        return {
+          status: r.status,
+          pp: { userProfile: parsed } as Record<string, unknown>,
+          pub: parsed.publicProfileInfo ?? null,
+          info: parsed.userInfo ?? null,
+          meta: { source: "rsc" },
+        };
+      }
+    } catch {
+      /* fallback to OG */
+    }
+  }
+  const ogTitle = r.text.match(/<meta[^>]+property="og:title"[^>]+content="([^"]+)"/i)?.[1]?.trim() ?? "";
+  const ogDesc = r.text.match(/<meta[^>]+(?:property="og:description"|name="description")[^>]+content="([^"]+)"/i)?.[1]?.trim() ?? "";
+  const ogImg = r.text.match(/<meta[^>]+property="og:image"[^>]+content="([^"]+)"/i)?.[1]?.trim() ?? "";
+  if (ogTitle && !/snapchat\s*[-–|]?\s*(page not found|404)/i.test(ogTitle) && !/^snapchat$/i.test(ogTitle)) {
+    const cleanTitle = ogTitle.replace(/\s*\(@?[^)]+\)\s*on Snapchat$/i, "").replace(/\s*on Snapchat$/i, "").trim();
     return {
       status: r.status,
-      pp,
-      pub: (up.publicProfileInfo as SnapPublic) ?? null,
-      info: (up.userInfo as SnapUserInfo) ?? null,
-      meta: { spotlight: Array.isArray(pp.spotlightHighlights) ? pp.spotlightHighlights.length : 0, highlights: Array.isArray(pp.curatedHighlights) ? pp.curatedHighlights.length : 0, lenses: Array.isArray(pp.lenses) ? pp.lenses.length : 0, story: Boolean(pp.story?.snapList?.length) },
+      pp: { description: ogDesc },
+      pub: { title: cleanTitle, username: h, bio: ogDesc || undefined, squareHeroImageUrl: ogImg || undefined } as unknown as SnapPublic,
+      info: { displayName: cleanTitle, username: h } as unknown as SnapUserInfo,
+      meta: { source: "og_fallback" },
     };
-  } catch {
-    return { status: r.status, pub: null, info: null, meta: null };
   }
+  return { status: r.status, pub: null, info: null, meta: null };
 }
 
 /* ----------------- محتوى سناب شات العام: القصة، Spotlight، المختارات، العدسات، التعليقات ----------------- */
