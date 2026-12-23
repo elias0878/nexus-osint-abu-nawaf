@@ -106,6 +106,10 @@ const SHARED_PLATFORM_ROOTS = [
   "cash.app",
   "venmo.com",
   "opensea.io",
+  "duolingo.com",
+  "gravatar.com",
+  "speedrun.com",
+  "namemc.com",
 ];
 
 export function isSharedPlatformHost(host: string): boolean {

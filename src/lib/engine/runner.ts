@@ -1052,13 +1052,21 @@ async function worker(state: RunState, keys: Record<string, string>) {
           .returning({ id: entities.id, value: entities.value, depth: entities.depth });
     for (const o of over.slice(0, 5)) await addLog(state.id, "info", `⊘ بلغت الحد الأقصى للعمق (${state.opts.maxDepth}): [عمق ${o.depth}] ${o.value} — لم يُوسَّع`);
     if (over.length > 5) await addLog(state.id, "info", `⊘ بلغت الحد الأقصى للعمق: و${over.length - 5} عنصراً آخر`);
-    const ent = await claim(state.id, state.opts.maxDepth);
+    // يُحسب العامل نشطاً قبل المطالبة: وإلا خرج عمّال مبكراً وانخفض التوازي الفعلي
+    state.active++;
+    let ent: Awaited<ReturnType<typeof claim>> = null;
+    try {
+      ent = await claim(state.id, state.opts.maxDepth);
+    } catch (e) {
+      state.active--;
+      throw e;
+    }
     if (!ent) {
+      state.active--;
       if (state.active === 0) return;
-      await sleep(400);
+      await sleep(100);
       continue;
     }
-    state.active++;
     try {
       // بوابة الانجراف على الطابور القائم أيضاً (عناصر أُدرجت قبل القاعدة): كيان غير مؤكّد بعمق ≥2
       // لا يُوسَّع تلقائياً إلا إن كان له أصل موثوق (بذرة أو مؤكّد) — يمنع سلاسل «منصة ← حسابات المنصة ← …»
@@ -1262,7 +1270,9 @@ async function finalize(state: RunState) {
     WHERE investigation_id = ${id} AND status = 'pending' AND ignored = false AND depth > ${state.opts.maxDepth}
       AND COALESCE(data->>'specialize', 'false') <> 'true'`);
   for (;;) {
-    if (state.stopped || state.yielded) return;
+    // إيقاف أثناء التقارير الختامية: يُسجَّل «متوقف» بدل بقاء الحالة running ثم إعادة التشغيل تلقائياً
+    if (state.stopped) return finalize(state);
+    if (state.yielded) return;
     const left = await db.execute(sql`
       SELECT count(*)::int AS c FROM entities
       WHERE investigation_id = ${id} AND status = 'pending' AND ignored = false
@@ -1437,6 +1447,9 @@ export async function createInvestigation(seeds: string[], forcedType: string, o
       // P-09: لقطة إعدادات مُثبّتة للقراءة فقط + بصمتها
       configSnapshot: { options: opts, fingerprint: fingerprint(opts), modules: MODULES.filter((m) => !opts.excludedModules.includes(m.id)).map((m) => m.id), createdBy: owner, at: new Date().toISOString(), seeds: typed.map((t) => ({ type: t.type, value: t.value })) } as unknown as Record<string, unknown>,
       owner,
+      // الافتراضي «محفوظ» 30 يوماً (يبدأ العدّ بعد الاكتمال) — لا تُفقد النتائج بعد 24 ساعة
+      retention: "saved",
+      keep: true,
       timeline: [{ at: new Date().toISOString(), event: "created", detail: `${typed.length} هدف · بواسطة ${owner}` }],
     })
     .returning({ id: investigations.id });
@@ -1713,10 +1726,11 @@ export async function maintenance() {
   await db.execute(sql`
     UPDATE investigations SET expires_at = COALESCE(finished_at, updated_at, created_at) + interval '30 days'
     WHERE expires_at IS NULL AND retention = 'saved' AND status IN ('done','stopped','error')`);
-  // تحقيقات عالقة لساعات بلا أي نشاط (نسخة serverless ماتت أثناء التشغيل): تُوقَف وتأخذ مهلتها كي لا تبقى معلّقة للأبد
+  // تحقيقات عالقة يومين بلا أي نشاط: تُغلق بمهلة سياستها. 48س لا 6س كي تمر عليها محاولة استكمال يومية (cron) قبل الإغلاق
   const stuck = await db.execute(sql`
-    UPDATE investigations SET status = 'error', finished_at = now(), expires_at = now() + interval '1 day', updated_at = now()
-    WHERE status IN ('queued','running') AND COALESCE(lease_until, updated_at, created_at) < now() - interval '6 hours'
+    UPDATE investigations SET status = 'error', finished_at = now(), updated_at = now(),
+      expires_at = CASE retention WHEN 'archive' THEN NULL WHEN 'saved' THEN now() + interval '30 days' ELSE now() + interval '1 day' END
+    WHERE status IN ('queued','running') AND COALESCE(lease_until, updated_at, created_at) < now() - interval '48 hours'
     RETURNING id`);
   const stuckIds = (stuck.rows as { id: number }[]).map((r) => Number(r.id));
   const { expired: expired2, expiredSaved: saved2 } = await maintenancePreview();
@@ -1726,13 +1740,9 @@ export async function maintenance() {
   for (const e of toDelete) await deleteInvestigation(e.id);
   for (const s0 of toDemote) {
     await db.update(investigations).set({ retention: "temporary", keep: false, expiresAt: new Date(now.getTime() + 24 * 3600_000) }).where(eq(investigations.id, s0.id));
-    await pushTimeline(s0.id, "retention", "انتهت مهلة الحفظ — خُفّض إلى مؤقت 24س");
+    await pushTimeline(s0.id, "retention", "انتهت مهلة الحفظ (30 يوماً) — خُفّض إلى مؤقت 24س");
   }
-  if (stuckIds.length) await addLog(0, "warn", `♻ أُغلقت ${stuckIds.length} تحقيقاً عالقاً (بلا نشاط 6س)`).catch(() => {});
-  for (const s of expiredSaved) {
-    await db.update(investigations).set({ retention: "temporary", keep: false, expiresAt: new Date(now.getTime() + 24 * 3600_000) }).where(eq(investigations.id, s.id));
-    await pushTimeline(s.id, "retention", "انتهت مهلة الحفظ (30 يوماً) — خُفّض إلى مؤقت 24س");
-  }
+  if (stuckIds.length) await addLog(0, "warn", `♻ أُغلقت ${stuckIds.length} تحقيقاً عالقاً (بلا نشاط 48س)`).catch(() => {});
   // كنس التعليق على مستوى كل التحقيقات: نتائج/حواف بلا كيانات تُحذف، وأيتام بلا أي ارتباط تُنظّف
   let swept = { staleResults: 0, staleEdges: 0, orphans: 0, investigations: 0 };
   try {

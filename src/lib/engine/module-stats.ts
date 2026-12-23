@@ -135,7 +135,7 @@ export async function recordModuleStat(mod: string, r: ModuleStatIn): Promise<vo
         max_ms = GREATEST(module_stats.max_ms, ${Math.round(r.ms)}),
         total_cands = module_stats.total_cands + ${r.cands},
         recent_ms = (
-          SELECT COALESCE(jsonb_agg(v ORDER BY ord DESC), '[]'::jsonb)
+          SELECT COALESCE(jsonb_agg(v ORDER BY ord ASC), '[]'::jsonb)
           FROM (
             SELECT t.v AS v, t.ord AS ord
             FROM jsonb_array_elements(COALESCE(module_stats.recent_ms, '[]'::jsonb) || ${recent}::jsonb)

@@ -956,15 +956,24 @@ export async function archiveHttp(url: string, o: HttpOpts & { retries?: number 
   return o.signal ? Promise.race([shared, new Promise<never>((_, rej) => o.signal!.addEventListener("abort", () => rej(new Error("انتهت مهلة انتظار أرشيف Wayback (timeout)")), { once: true }))]) : shared;
 }
 
+/** قاطع دائرة للأرشيف: 5 ردود رفض (429/503) متتالية توقف الطلبات 60ث بدل استنزاف زمن التحقيق في إعادة المحاولة */
+const arcBrk = { fails: 0, until: 0 };
 async function archiveRaw(url: string, o: HttpOpts & { retries?: number }): Promise<HttpRes> {
   return archiveSlots(async () => {
     for (let i = 0; i < (o.retries ?? 3); i++) {
+      if (Date.now() < arcBrk.until) throw new Error("أرشيف Wayback مشغول مؤقتاً (قاطع الدائرة)");
       try {
         const r = await http(url, { ...o, trusted: true });
         if (r.status === 429 || r.status === 503) {
+          if (++arcBrk.fails >= 5) {
+            arcBrk.until = Date.now() + 60_000;
+            arcBrk.fails = 3; // بعد الهدنة يكفي رفضان جديدان لإعادة الفتح
+            continue;
+          }
           await sleep(1800 * (i + 1));
           continue;
         }
+        arcBrk.fails = 0;
         return r;
       } catch (e) {
         if (o.signal?.aborted) throw e;

@@ -25,12 +25,14 @@ async function loadTs(relPath, name) {
   return import(pathToFileURL(outfile).href);
 }
 
-let detect, admiralty, util;
+let detect, admiralty, util, helpers, reportSpec;
 
 test.before(async () => {
   detect = await loadTs("src/lib/detect.ts", "detect");
   admiralty = await loadTs("src/lib/engine/admiralty.ts", "admiralty");
   util = await loadTs("src/lib/engine/util.ts", "util");
+  helpers = await loadTs("src/lib/engine/helpers.ts", "helpers");
+  reportSpec = await loadTs("src/lib/report-spec.ts", "report-spec");
 });
 
 test.after(() => {
@@ -120,4 +122,20 @@ test("schema, registry, crypto_osint, and next.config.ts invariants hold", () =>
   const cfg = fs.readFileSync(path.join(ROOT, "next.config.ts"), "utf8");
   assert.ok(!cfg.includes('"/api/**/*": ["./vendor/**/*"]'));
   assert.ok(cfg.includes("./vendor/tools/**/*"));
+});
+
+test("shared platforms keep the profile URL and never become a target domain", () => {
+  for (const url of ["https://www.duolingo.com/profile/vercel", "https://gravatar.com/vercel", "https://www.speedrun.com/users/vercel", "https://namemc.com/profile/Vercel"]) {
+    assert.equal(helpers.isSharedPlatformHost(new URL(url).hostname), true, url);
+    assert.notEqual(helpers.urlToCandidate(url, 70, "link")?.type, "domain", url);
+  }
+  assert.equal(helpers.isSharedPlatformHost("example.org"), false);
+});
+
+test("PDF default is the brief preset while explicit full specs survive sanitizing", () => {
+  const { sanitizeReportSpec, DEFAULT_REPORT_SPEC, FULL_REPORT_SPEC, REPORT_SECTIONS } = reportSpec;
+  assert.deepEqual(sanitizeReportSpec({}), DEFAULT_REPORT_SPEC);
+  assert.ok(DEFAULT_REPORT_SPEC.sections.length < REPORT_SECTIONS.length);
+  assert.equal(FULL_REPORT_SPEC.sections.length, REPORT_SECTIONS.length);
+  assert.deepEqual(sanitizeReportSpec(FULL_REPORT_SPEC), FULL_REPORT_SPEC);
 });

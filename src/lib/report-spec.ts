@@ -109,7 +109,8 @@ export function categoryOf(type: string): ReportCategory {
 const ALL_SECTIONS = REPORT_SECTIONS.map((s) => s.id);
 const ALL_CATS = REPORT_CATEGORIES.map((c) => c.id);
 
-export const DEFAULT_REPORT_SPEC: ReportSpec = {
+/** كل الأقسام والبيانات والوسائط — يُستخدم للتقرير الرسمي HTML وحفظ وسائط الأدلة */
+export const FULL_REPORT_SPEC: ReportSpec = {
   sections: ALL_SECTIONS,
   categories: ALL_CATS,
   confidence: "all",
@@ -144,8 +145,12 @@ export const REPORT_PRESETS: { id: string; label: string; hint: string; apply: (
     hint: "كل الأقسام لكن البيانات المثبتة فقط وبلا ملاحق",
     apply: (s) => ({ ...s, sections: ALL_SECTIONS.filter((x) => !x.startsWith("app_") && x !== "unverified"), categories: ALL_CATS, confidence: "verified", images: "medium", maxMedia: 0, maxItemsPerList: 0 }),
   },
-  { id: "noapp", label: "بدون ملاحق", hint: "التقرير الكامل دون الملاحق الخام", apply: (s) => ({ ...s, sections: ALL_SECTIONS.filter((x) => !x.startsWith("app_")), categories: ALL_CATS, confidence: "all" }) },
+  { id: "noapp", label: "بدون ملاحق", hint: "التقرير الكامل دون الملاحق الخام", apply: (s) => ({ ...s, sections: ALL_SECTIONS.filter((x) => !x.startsWith("app_")), categories: ALL_CATS, confidence: "all", images: "medium", maxMedia: 0, maxItemsPerList: 0 }) },
 ];
+
+/** قالب PDF الافتراضي: المختصر (الكامل يبقى متاحاً بضغطة من القوالب) */
+export const DEFAULT_REPORT_PRESET = "exec";
+export const DEFAULT_REPORT_SPEC: ReportSpec = (REPORT_PRESETS.find((p) => p.id === DEFAULT_REPORT_PRESET) ?? REPORT_PRESETS[0]).apply(FULL_REPORT_SPEC);
 
 const clampN = (v: unknown, lo: number, hi: number, d: number) => {
   const n = Math.round(Number(v));
@@ -162,12 +167,12 @@ export function sanitizeReportSpec(x: unknown): ReportSpec {
   return {
     sections,
     categories,
-    confidence: o.confidence === "verified" || o.confidence === "min" ? o.confidence : "all",
+    confidence: o.confidence === "all" || o.confidence === "verified" || o.confidence === "min" ? o.confidence : d.confidence,
     minConfidence: clampN(o.minConfidence, 0, 100, d.minConfidence),
     includeIgnored: typeof o.includeIgnored === "boolean" ? o.includeIgnored : d.includeIgnored,
-    images: o.images === "none" || o.images === "small" || o.images === "large" ? o.images : "medium",
-    maxMedia: clampN(o.maxMedia, 0, 5000, 0),
-    maxItemsPerList: clampN(o.maxItemsPerList, 0, 100000, 0),
+    images: o.images === "none" || o.images === "small" || o.images === "medium" || o.images === "large" ? o.images : d.images,
+    maxMedia: clampN(o.maxMedia, 0, 5000, d.maxMedia),
+    maxItemsPerList: clampN(o.maxItemsPerList, 0, 100000, d.maxItemsPerList),
     maxConnRows: clampN(o.maxConnRows, 0, 100000, d.maxConnRows),
     logLines: clampN(o.logLines, 0, 100000, d.logLines),
     paper: o.paper === "Letter" || o.paper === "A3" ? o.paper : "A4",

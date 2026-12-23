@@ -12,7 +12,7 @@ import { MODULE_MAP } from "./registry";
 import { buildPir, buildWatermark, loadInvBundle } from "./report";
 import { buildSummary } from "./summary";
 import { loadMediaMap, mediaSrc, resizedMedia, warmMedia } from "./media-cache";
-import { categoryOf, DEFAULT_REPORT_SPEC, IMAGE_WIDTH, type ReportSectionId, type ReportSpec } from "@/lib/report-spec";
+import { categoryOf, FULL_REPORT_SPEC, IMAGE_WIDTH, type ReportSectionId, type ReportSpec } from "@/lib/report-spec";
 
 type Obj = Record<string, unknown>;
 
@@ -283,7 +283,7 @@ export interface ReportParts {
 async function buildReportCore(id: number, o: ReportOpts): Promise<{ html: string; media: string[]; ref: string; sections: number; parts: ReportParts } | null> {
   const b0 = await loadInvBundle(id);
   if (!b0) return null;
-  const spec = o.spec ?? DEFAULT_REPORT_SPEC;
+  const spec = o.spec ?? FULL_REPORT_SPEC;
   const on = (k: ReportSectionId) => spec.sections.includes(k);
   // تصفية البيانات حسب التخصيص (البذور تبقى دائماً)
   const optsPre = resolveOptions(b0.inv.options as Partial<InvOptions>);

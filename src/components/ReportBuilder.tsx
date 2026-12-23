@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Modal } from "@/components/ui";
 import {
+  DEFAULT_REPORT_PRESET,
   DEFAULT_REPORT_SPEC,
   REPORT_CATEGORIES,
   REPORT_PRESETS,
@@ -34,7 +35,7 @@ export default function ReportBuilder({ invId, counts, onClose }: { invId: numbe
     }
   });
   const [spec, setSpec] = useState<ReportSpec>(saved ?? DEFAULT_REPORT_SPEC);
-  const [preset, setPreset] = useState<string>(saved ? "" : "full");
+  const [preset, setPreset] = useState<string>(saved ? "" : DEFAULT_REPORT_PRESET);
   const [more, setMore] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");

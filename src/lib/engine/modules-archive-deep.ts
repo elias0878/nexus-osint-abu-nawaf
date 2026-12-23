@@ -1,6 +1,6 @@
 import { gunzipSync } from "node:zlib";
 import { classifyUrl } from "@/lib/detect";
-import { dedupeCandidates, profileUrlFor, textCandidates, urlToCandidate } from "./helpers";
+import { dedupeCandidates, isSharedPlatformHost, profileUrlFor, textCandidates, urlToCandidate } from "./helpers";
 import { archiveHttp, waybackLink } from "./modules-web";
 import { fail, ok, type Candidate, type ModuleCtx, type ModuleDef } from "./types";
 import {
@@ -195,7 +195,12 @@ const archiveDeep: ModuleDef = {
     const data: Record<string, any> = { target: value, type };
 
     // أهداف الاستعلام
-    const host = type === "domain" ? value : type === "url" ? hostOf(value) : "";
+    // رابط على منصة مشتركة (soundcloud.com/x): الهدف هو الصفحة لا نطاق المنصة كله.
+    // جذر موقع مستقل على استضافة مشتركة (x.vercel.app) يبقى هدفاً كاملاً.
+    const urlHost = type === "url" ? hostOf(value) : "";
+    const hasPath = /^https?:\/\/[^/?#]+\/[^?#]/i.test(value);
+    const sharedHost = Boolean(urlHost && hasPath && isSharedPlatformHost(urlHost));
+    const host = type === "domain" ? value : sharedHost ? "" : urlHost;
     const profileUrl = profileUrlFor(type, value) ?? (type === "url" ? value : null);
     const cdxTargets: string[] = [];
     if (type === "domain") cdxTargets.push(value);

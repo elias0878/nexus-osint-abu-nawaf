@@ -15,7 +15,8 @@ export async function GET(req: Request) {
   const secret = process.env.CRON_SECRET;
   if (!secret) return NextResponse.json({ error: "CRON_SECRET غير مضبوط — رفض مقصود (fail-closed)" }, { status: 503 });
   if (!secretOk(req.headers.get("authorization"), `Bearer ${secret}`)) return NextResponse.json({ error: "unauthorized" }, { status: 401 });
-  const r = await maintenance();
+  // الاستكمال أولاً: تحقيق توقف في منتصفه يُستأنف (ويأخذ عقداً جديداً) بدل أن يُغلق كخطأ
   await ensureRecovery().catch(() => {});
+  const r = await maintenance();
   return NextResponse.json({ ok: true, by: "system (cron)", ...r });
 }
