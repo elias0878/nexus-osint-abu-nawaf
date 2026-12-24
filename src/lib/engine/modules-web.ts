@@ -1,13 +1,15 @@
+import { confirmSame, imagePrint } from "./reverse-image";
 import crypto from "node:crypto";
 import dns from "node:dns/promises";
 import { parsePhoneNumberFromString } from "libphonenumber-js/max";
 import exifr from "exifr";
-import { classifyUrl } from "@/lib/detect";
-import { dedupeCandidates, isoDate, mineTextCandidates, profileUrlFor, stripTags, textCandidates, urlToCandidate } from "./helpers";
+import { canonicalImageUrl, classifyUrl } from "@/lib/detect";
+import { dedupeCandidates, isoDate, isSharedPlatformHost, mineTextCandidates, profileUrlFor, stripTags, textCandidates, urlToCandidate, handleFitsName, isPublisherMail, isSiteBrand } from "./helpers";
 import { fxUser, enumerateUsername, ghHeaders } from "./modules-social";
 import { fail, ok, type Candidate, type ModuleCtx, type ModuleDef } from "./types";
 import { extractContent } from "./extract";
-import { multiSearch, QUOTE_RESPECTING, readSearchPage, termPattern, xRealtimeSearch, type EngineStat, type PageRead, type XRealtimeResult } from "./search-engines";
+import { mineItems, type TextItem } from "./text-miner";
+import { multiSearch, OPERATOR_ENGINES, QUOTE_RESPECTING, readSearchPage, termPattern, xRealtimeSearch, type EngineStat, type PageRead, type XRealtimeResult } from "./search-engines";
 import {
   cleanProfileTitle,
   computeImageFingerprints,
@@ -32,6 +34,8 @@ import {
   sleep,
   type HttpOpts,
   type HttpRes,
+  normAr,
+  toAsciiDigits,
 } from "./util";
 
 /* =============================== web_search =============================== */
@@ -140,8 +144,8 @@ export function buildQueries(type: string, value: string): { q: string; term: st
     const digits = v.replace(/\D/g, "");
     // الصيغة المحلية المتصلة (مثل 01559467755) هي الأكثر انتشاراً في الإعلانات والصفحات العربية — كانت غائبة
     const localJoined = pn ? pn.formatNational().replace(/\D/g, "") : "";
-    const forms = [localJoined, pn?.number, pn?.formatInternational(), digits].filter((f): f is string => Boolean(f) && f!.replace(/\D/g, "").length >= 7);
-    return [...new Set(forms)].slice(0, 4).map((f) => ({ q: `"${f}"`, term: digits.slice(-9) }));
+    const forms = [localJoined, pn?.number, pn?.formatInternational(), pn?.formatNational(), digits].filter((f): f is string => Boolean(f) && f!.replace(/\D/g, "").length >= 7);
+    return [...new Set(forms)].slice(0, 5).map((f) => ({ q: `"${f}"`, term: digits.slice(-9) }));
   }
   if (type === "domain") return [{ q: `"${v}" -site:${v}`, term: v }, { q: `site:${v} (contact OR about OR team OR "@${v}")`, term: v }];
   if (type === "name") {
@@ -159,6 +163,17 @@ export function buildQueries(type: string, value: string): { q: string; term: st
 
 /** تحقق صارم من حدود الكلمة حتى لا يتطابق "ali" داخل "california" أو "quality" */
 
+const PLATFORM_TAIL = "Instagram|TikTok|YouTube|X|Twitter|Facebook|LinkedIn|Threads|Snapchat|Telegram|Pinterest|Reddit|GitHub|SoundCloud|Twitch|Linktree|Medium|انستقرام|إنستغرام|تيك توك|يوتيوب|فيسبوك|تويتر|سناب شات|تيليجرام";
+/** الاسم الظاهر من عنوان نتيجة ملف شخصي: «أحمد علي (@handle) • Instagram photos» · «Dan Abramov - YouTube» */
+export function nameFromTitle(title: string, handle: string): string | undefined {
+  const t = title.replace(/\s+/g, " ").trim();
+  const h = handle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const m = t.match(new RegExp(`^(.{2,60}?)\\s*[(（]\\s*@?${h}\\s*[)）]`, "iu")) ?? t.match(new RegExp(`^(.{2,60}?)\\s*(?:[-–—|•·:/]|\\bon\\b|على)\\s*(?:${PLATFORM_TAIL})(?![\\p{L}])`, "iu"));
+  const v = m?.[1]?.replace(/^[«"“]+|[»"”]+$/g, "").replace(/\s*[-–—|•·,]\s*$/, "").trim();
+  if (!v || /^(?:file |page )?not found|rate limit|too many requests|just a moment|access denied|log ?in|sign ?(?:in|up)|error\b|untitled/i.test(v) || isGenericName(v, handle) || v.replace(/^@/, "").toLowerCase() === handle.toLowerCase()) return undefined;
+  return v;
+}
+
 const webSearch: ModuleDef = {
   id: "web_search",
   name: "البحث المتقدم متعدد المحركات (Dorks + تحقق حدود التطابق)",
@@ -172,6 +187,7 @@ const webSearch: ModuleDef = {
       return ok({ skipped: "تخطّي البحث الموسّع لحساب غير مؤكّد الارتباط" }, [], { engine: "multi-search" });
     }
     const { type, value } = ctx.entity;
+    if (type === "keyword" && ctx.entity.depth > 0 && !ctx.entity.data?.manual_run && [...value.replace(/[^\p{L}\p{N}]/gu, "")].length < 5) return ok({ skipped: `«${value}» كلمة قصيرة عامة — البحث بها يعيد صفحات عن غير الهدف` }, [], { engine: "multi-search" });
     // نفس المعرّف مُحوَّر إلى كيان «اسم مستخدم» → البحث هناك نفسه حرفياً؛ لا نكرّر الاستعلامات (كانت تُستهلك حصة المحركات مرتين)
     if (type !== "username" && type.endsWith("_account")) {
       const h = (/^https?:\/\//i.test(value) ? classifyUrl(value)?.handle ?? "" : value).replace(/^@/, "").toLowerCase();
@@ -193,7 +209,10 @@ const webSearch: ModuleDef = {
       qs.splice(1, 0, { q: `"${nick}"`, term: nick });
     }
     const t0 = Date.now();
-    const nQueries = Math.min(qs.length, ctx.opts.searchPages >= 2 ? 3 : 2);
+    // البذرة تُبحث بكل الدوركات؛ الفروع بأقل (حصة المحركات تتقاسمها كل كيانات التحقيق)
+    // حساب ضعيف الصلة: استعلام واحد يكفي لاكتشاف ما يربطه بالهدف، بدل إنفاق حصة المحركات على شخص آخر
+    const weak = ctx.entity.depth > 0 && !ctx.entity.data?.corroborated && !ctx.entity.data?.provisional && !ctx.entity.data?.manual_run && type !== "phone" && type !== "email" && Number(ctx.entity.confidence ?? 0) < 70;
+    const nQueries = weak ? 1 : Math.min(qs.length, ctx.opts.searchPages >= 2 ? (ctx.entity.depth === 0 || ctx.entity.data?.manual_run ? 5 : 3) : 2);
     const kind: "phone" | "handle" | "text" = type === "phone" ? "phone" : type === "username" || type.endsWith("_account") ? "handle" : "text";
     const primaryTerm = qs[0].term.toLowerCase().replace(/^@/, "");
 
@@ -204,23 +223,37 @@ const webSearch: ModuleDef = {
     // 1) البحث: كل استعلام على كل المحركات المتاحة بالتوازي (Yahoo! Japan/Seznam/Naver/Brave/DDG/Bing + المفاتيح إن وُجدت)
     const engineAgg = new Map<string, EngineStat & { queries: number }>();
     const raw: SearchHit[] = [];
-    for (let i = 0; i < nQueries; i++) {
-      if (ctx.signal.aborted || Date.now() - t0 > 35_000) break;
-      const { hits, stats } = await multiSearch(qs[i].q, { pages: ctx.opts.searchPages, keys: ctx.keys, useLocal: ctx.opts.useLocalEngines, signal: ctx.signal, term: value.replace(/^@/, ""), withMwmbl: i === 0 && kind !== "phone" });
+    // الاستعلام الأساسي على كل المحركات، والدوركات بالتوازي معه على ما يفهم site: وOR فقط (كانت متتابعة فلا يُنفَّذ أغلبها)
+    let ran = 0;
+    await pool(qs.slice(0, nQueries).map((x, i) => ({ ...x, i })), 3, async ({ q, term: qTerm, i }) => {
+      if (ctx.signal.aborted || Date.now() - t0 > 30_000) return;
+      ran++;
+      const operators = kind === "phone" ? i > 1 : i > 0;
+      const { hits, stats } = await multiSearch(q, {
+        pages: i === 0 && !weak ? ctx.opts.searchPages : 1,
+        keys: ctx.keys,
+        useLocal: ctx.opts.useLocalEngines,
+        signal: ctx.signal,
+        term: value.replace(/^@/, ""),
+        altTerms: qTerm.toLowerCase() !== primaryTerm ? [qTerm] : undefined,
+        withMwmbl: i === 0 && kind !== "phone",
+        only: operators ? OPERATOR_ENGINES : undefined,
+      });
       raw.push(...hits);
       for (const s of stats) {
         const prev = engineAgg.get(s.engine);
         if (!prev) engineAgg.set(s.engine, { ...s, queries: 1 });
         else {
           prev.total += s.total;
-          prev.ms += s.ms;
+          prev.ms = Math.max(prev.ms, s.ms);
           prev.queries++;
+          if (s.off_topic) prev.off_topic = (prev.off_topic ?? 0) + s.off_topic;
           if (s.status === "ok") prev.status = "ok";
           else if (prev.status !== "ok" && s.status === "empty") prev.status = "empty";
           if (s.error && !prev.error) prev.error = s.error;
         }
       }
-    }
+    });
     const engineStats = [...engineAgg.values()];
     const used = engineStats.map((s) => s.engine);
 
@@ -256,13 +289,16 @@ const webSearch: ModuleDef = {
     });
 
     // 4) قراءة صفحات النتائج نفسها: المطابقة (لاستخراج المحتوى) + غير المؤكدة من المحركات التي تحترم الاقتباس (للتحقق)
-    const readBudget = Math.max(6, Math.min(16, ctx.opts.searchPages * 5));
+    const readBudget = weak ? 4 : Math.max(6, Math.min(16, ctx.opts.searchPages * 5));
+    // الأولوية لما يُقرأ فعلاً: مواقع/منتديات/مقالات تذكر الهدف، ثم المنشورات، وآخراً ملفات المنصات (لها وحداتها، وغالباً جدار دخول)
+    const WALLED = /(^|\.)(instagram|facebook|tiktok|snapchat|linkedin|x|twitter|threads)\.(com|net)$/i;
+    const readCost = (r: Row) => (WALLED.test(hostOf(r.url)) ? (classifyUrl(r.url)?.handle.toLowerCase() === primaryTerm ? 3 : 2) : classifyUrl(r.url) ? 1 : 0);
     const toRead: Row[] = [
-      ...rows.filter((r) => r.relevant).sort((a, b) => b.found_by.length - a.found_by.length),
-      ...rows.filter((r) => !r.relevant && r.found_by.some((e) => QUOTE_RESPECTING.has(e))).slice(0, 8),
+      ...rows.filter((r) => r.relevant).sort((a, b) => readCost(a) - readCost(b) || b.found_by.length - a.found_by.length),
+      ...rows.filter((r) => !r.relevant && r.found_by.some((e) => QUOTE_RESPECTING.has(e))).slice(0, 5),
     ].slice(0, readBudget);
     let readCount = 0;
-    await pool(toRead, 5, async (r) => {
+    await pool(toRead, 6, async (r) => {
       if (ctx.signal.aborted || Date.now() - t0 > 70_000) return;
       try {
         r.page = await readSearchPage(r.url, kind === "phone" ? value : primaryTerm, kind, ctx.signal);
@@ -300,59 +336,80 @@ const webSearch: ModuleDef = {
     const verify = ctx.opts.verifyResults;
     const isHandleSeed = kind === "handle";
     const cands: Candidate[] = [];
+    const items: TextItem[] = [];
+    const BROKERS = /rocketreach|zoominfo|lusha|signalhire|apollo\.io|contactout/i;
+    const nearTerm = (txt: string) => {
+      const re = termPattern(kind === "phone" ? value : primaryTerm, kind);
+      const flat = kind === "phone" ? toAsciiDigits(txt) : normAr(txt);
+      const at = [...flat.matchAll(re)].map((m) => m.index ?? 0);
+      return at.length ? at.slice(0, 4).map((i) => txt.slice(Math.max(0, i - 170), i + 230)).join(" \n ") : "";
+    };
+    let pageBranches = 0;
     for (const h of rows) {
       if (verify && !h.relevant) continue;
       const cls = classifyUrl(h.url);
+      const pg = h.page;
+      const read = Boolean(h.relevant && pg?.ok && pg.term_found);
+      const title = pg?.title || h.title;
+      const exact = Boolean(cls && cls.handle.toLowerCase() === primaryTerm);
+      // «torvalds vs gaearon» صفحة مقارنة: ليست عن الهدف وحده ولا روابطها له
+      const titled = normAr(title ?? "").toLowerCase().includes(normAr(primaryTerm).toLowerCase()) && !/\b(?:vs\.?|versus)\b|مقارنة بين/i.test(title ?? "");
+      const aboutTarget = exact || titled;
       if (cls) {
-        const exact = cls.handle.toLowerCase() === primaryTerm;
-        if (!(isHandleSeed && !exact)) {
+        // البحث باسم: صاحب المنشور ليس الهدف لمجرد أن معلّقاً ذكر الاسم — يلزم أن يكون الاسم في عنوان الصفحة أو الحساب
+        if (!(isHandleSeed && !exact) && !(ctx.entity.type === "name" && !exact && !titled)) {
+          // عنوان نتيجة الملف الشخصي يحمل الاسم، ومقتطفها يحمل السيرة/العدّادات — كانا يضيعان
+          const nm = exact ? (nameFromTitle(h.title ?? "", cls.handle) ?? nameFromTitle(pg?.title ?? "", cls.handle)) : undefined;
           cands.push({
             type: cls.type,
             value: cls.value,
-            label: cls.platform,
+            label: nm ? `${nm} (${cls.platform})` : cls.platform,
             relation: exact ? "حساب مطابق في نتائج البحث" : "حساب ظهر في سياق الهدف",
-            confidence: exact ? (h.page?.term_found ? 70 : 66) : 52,
+            confidence: exact ? (read ? 70 : 66) + (h.found_by.length > 1 ? 4 : 0) : 52,
             origin: exact ? "handle_match" : "search",
-            data: { platform: cls.platform, url: cls.url, via: h.found_by.join("+") },
+            data: { platform: cls.platform, url: cls.url, via: h.found_by.join("+"), ...(nm ? { name: nm } : {}), ...(h.snippet ? { search_snippet: h.snippet.slice(0, 400) } : {}), evidence: { quote: (/^\s*(?:just a moment|attention required|access denied|checking your browser)/i.test(h.snippet || title || "") ? cls.url : h.snippet || title || "").slice(0, 220), url: h.url, from: "نتيجة بحث" } },
           });
+          if (nm && looksLikeRealName(nm) && !isGenericName(nm, cls.handle)) cands.push({ type: "name", value: nm.slice(0, 80), relation: `الاسم الظاهر لحساب ${cls.platform} في نتائج البحث`, confidence: 58, origin: "handle_match", data: { platform: cls.platform, evidence: { quote: title, url: h.url, from: "عنوان نتيجة بحث" } } });
         }
       } else {
         const hd = hostOf(h.url);
-        if (hd) cands.push({ type: "domain", value: hd, relation: "ظهر في نتائج البحث", confidence: 34, origin: "search", data: { url: h.url } });
-        if (ctx.opts.searchLinksAsEntities && h.relevant) cands.push({ type: "url", value: h.url, label: h.title.slice(0, 90), relation: "نتيجة بحث مطابقة", confidence: 52, origin: "search" });
+        const label = hd.replace(/^www\./, "").split(".")[0]?.replace(/[^\p{L}\p{N}]/gu, "").toLowerCase() ?? "";
+        // نطاق يحمل اسم الهدف نفسه (ksahack01.com) = موقعه المرجّح؛ غيره مجرد موقع ذكره
+        if (hd && kind === "handle" && label.length >= 5 && label === primaryTerm.replace(/[^\p{L}\p{N}]/gu, "")) cands.push({ type: "domain", value: hd, relation: "نطاق بنفس معرّف الهدف في نتائج البحث", confidence: 66, origin: "handle_match", data: { url: h.url, evidence: { quote: title, url: h.url, from: "نتيجة بحث" } } });
+        // صفحة قُرئت فعلاً وموضوعها الهدف = فرع يُحلَّل (كاتب، روابط، تواصل)
+        const strong = read && !BROKERS.test(h.url) && (titled || pg!.term_count >= 3);
+        if (strong && pageBranches < 5) {
+          pageBranches++;
+          cands.push({ type: "url", value: h.url, label: (title || hd).slice(0, 90), relation: titled ? "صفحة ويب موضوعها الهدف" : `صفحة ويب تذكر الهدف ${pg!.term_count} مرات`, confidence: titled ? 62 : 54, origin: "search", terminal: titled ? undefined : true, data: { kind: "search_page", host: hd, page_title: title, author: pg!.author, published: pg!.published, evidence: { quote: pg!.mentions[0]?.slice(0, 240), url: h.url, from: "صفحة مقروءة من البحث" } } });
+        } else if (ctx.opts.searchLinksAsEntities && h.relevant) cands.push({ type: "url", value: h.url, label: h.title.slice(0, 90), relation: "نتيجة بحث مطابقة", confidence: 52, origin: "search", terminal: true, data: { evidence: { quote: h.snippet?.slice(0, 220), url: h.url, from: "نتيجة بحث" } } });
       }
-      if (h.relevant && !/rocketreach|zoominfo|lusha|signalhire|apollo\.io|contactout/i.test(h.url)) {
-        for (const e of extractEmails(h.snippet)) {
-          if (e !== value.toLowerCase() && (e.includes(primaryTerm) || type === "email" || type === "name")) cands.push({ type: "email", value: e, relation: "بريد مقترن بالهدف في مقتطف بحث", confidence: 56, origin: "search" });
-        }
-        // الهاتف من المقتطف يُقبل فقط إذا وقع قريباً من المصطلح نفسه (±140 حرف) —
-        // رقم ظهر في مقطع بعيد عن الهدف (مثل ‎+967… في صفحة عشوائية) ليس بيانات الهدف.
-        {
-          const snip = h.snippet ?? "";
-          const ti = snip.toLowerCase().indexOf(primaryTerm);
-          if (ti >= 0) {
-            for (const p of extractPhones(snip)) {
-              const pi = snip.indexOf(p);
-              if (pi >= 0 && Math.abs(pi - ti) <= 140) cands.push({ type: "phone", value: p, relation: "هاتف مقترن بالهدف في مقتطف بحث", confidence: 50, origin: "search" });
-            }
-          }
-        }
+      // التنقيب: مقتطف النتيجة + ما يحيط بكل ذكر داخل الصفحة المقروءة (لا الصفحة كلها: بريد الموقع ليس بريد الهدف)
+      if (h.relevant && !BROKERS.test(h.url)) {
+        const at = pg?.published;
+        const snip = nearTerm(`${h.title} \n ${h.snippet ?? ""}`) || (exact ? `${h.title} \n ${h.snippet ?? ""}` : "");
+        if (read && pg!.near_text) items.push({ text: pg!.near_text, kind: "search", url: h.url, at, path: "page.near" });
+        if (snip && !(read && pg!.near_text?.includes(snip.slice(0, 60)))) items.push({ text: snip, kind: "search", url: h.url, at, path: "snippet" });
       }
-      const pg = h.page;
-      if (h.relevant && pg?.ok && pg.term_found) {
-        const src = { url: h.url, page_title: pg.title, via: "page_read" };
-        for (const e of pg.emails_near) if (e !== value.toLowerCase()) cands.push({ type: "email", value: e, relation: "بريد بجوار ذكر الهدف داخل صفحة مقروءة", confidence: 58, origin: "search", data: src });
-        for (const p of pg.phones_near) if (p.replace(/\D/g, "").slice(-9) !== value.replace(/\D/g, "").slice(-9)) cands.push({ type: "phone", value: p, relation: "هاتف بجوار ذكر الهدف داخل صفحة مقروءة", confidence: 52, origin: "search", data: src });
-        for (const s of pg.socials) {
-          if (s.exact) cands.push({ type: s.type, value: s.value, label: s.platform, relation: "حساب بنفس المعرّف مرتبط من صفحة تذكر الهدف", confidence: 64, origin: "handle_match", data: { ...src, platform: s.platform, url: s.url, found_on: h.url } });
-          else if (!isHandleSeed && pg.term_count >= 2 && !classifyUrl(h.url)) cands.push({ type: s.type, value: s.value, label: s.platform, relation: "حساب مرتبط من صفحة تذكر الهدف", confidence: 40, origin: "search", data: { ...src, platform: s.platform, url: s.url, found_on: h.url } });
+      if (read) {
+        const src = { url: h.url, page_title: pg!.title, via: "page_read" };
+        for (const s of pg!.socials) {
+          if (s.exact) cands.push({ type: s.type, value: s.value, label: s.platform, relation: "حساب بنفس المعرّف مرتبط من صفحة تذكر الهدف", confidence: 64, origin: "handle_match", data: { ...src, platform: s.platform, url: s.url, found_on: h.url, evidence: { quote: pg!.mentions[0]?.slice(0, 200), url: h.url, from: "رابط في صفحة تذكر الهدف" } } });
+          // صفحة عنوانها الهدف وروابطها قليلة = صفحته الشخصية: حساباتها له؛ غير ذلك روابط الموقع نفسه
+          else if (!cls && titled && pg!.socials.length <= 6 && !isSharedPlatformHost(hostOf(h.url)) && !hostOf(h.url).endsWith(hostOf(s.url).replace(/^www\./, "")) && !(kind === "text" && !(type === "name" ? (handleFitsName(s.value, value) ?? !isSiteBrand(h.url, s.value)) : !isSiteBrand(h.url, s.value)))) cands.push({ type: s.type, value: s.value, label: s.platform, relation: "حساب معلن في صفحة موضوعها الهدف", confidence: 54, origin: "search", data: { ...src, platform: s.platform, url: s.url, found_on: h.url, evidence: { quote: title, url: h.url, from: "رابط في صفحة موضوعها الهدف" } } });
         }
-        const pageCls = classifyUrl(h.url);
-        const aboutTarget = (pageCls && pageCls.handle.toLowerCase() === primaryTerm) || (pg.title ?? "").toLowerCase().includes(primaryTerm);
-        if (pg.image && /^https?:/i.test(pg.image) && aboutTarget && !/opengraph\.png|og-default|default[-_]?(?:og|share|image)|\/logo|favicon/i.test(pg.image)) {
-          cands.push({ type: "image", value: pg.image, relation: "صورة صفحة تذكر الهدف", confidence: 36, origin: "search", data: { kind: "search_page_image", source: h.url, host: hostOf(h.url) } });
+        if (aboutTarget && pg!.author && looksLikeRealName(pg!.author) && !isGenericName(pg!.author, primaryTerm) && (titled || exact)) cands.push({ type: "name", value: pg!.author.slice(0, 80), relation: `كاتب صفحة موضوعها الهدف (${hostOf(h.url)})`, confidence: 50, origin: "search", data: { evidence: { quote: `${pg!.author} — ${title}`.slice(0, 200), url: h.url, from: "صفحة مقروءة من البحث" } } });
+        if (pg!.image && /^https?:/i.test(pg!.image) && aboutTarget && !/opengraph\.png|opengraph\.githubassets|s0\.wp\.com\/_si|blank\.(?:jpe?g|png|gif)|og-default|default[-_]?(?:og|share|image)|\/logo|favicon/i.test(pg!.image)) {
+          cands.push({ type: "image", value: pg!.image, relation: "صورة صفحة موضوعها الهدف", confidence: exact ? 60 : 52, origin: "search", data: { kind: "search_page_image", source: h.url, host: hostOf(h.url) } });
         }
       }
+    }
+    const mined = mineItems(items, { handle: isHandleSeed ? primaryTerm : undefined, trusted: ctx.entity.depth === 0 || ctx.entity.data?.corroborated === true, tag: "بحث الويب" });
+    const selfDigits = kind === "phone" ? value.replace(/\D/g, "").slice(-9) : "";
+    for (const c of mined.candidates) {
+      if (c.value.toLowerCase() === value.toLowerCase() || (selfDigits && c.type === "phone" && c.value.replace(/\D/g, "").endsWith(selfDigits))) continue;
+      if (c.type === "location" || c.type === "domain") continue; // مدينة/نطاق في مقتطف بحث: لا يخص الهدف غالباً
+      if (c.type === "email" && isPublisherMail(String((c.data?.evidence as { url?: string } | undefined)?.url ?? ""), c.value, value)) continue; // support@الموقع ليس بريد الهدف
+      cands.push(c);
     }
 
     // 5ب) X: الحساب بنفس المعرّف (منشوراته مفهرسة) — نفس المعرّف فقط، لا يُعدّ دليلاً على الهوية ما لم يتقاطع
@@ -391,7 +448,7 @@ const webSearch: ModuleDef = {
     const pagesWithTerm = relevantRows.filter((r) => r.page?.term_found);
     const insights: string[] = [];
     const okEngines = engineStats.filter((s) => s.status === "ok").map((s) => s.label);
-    insights.push(`نُفّذ ${nQueries} استعلام دورك على ${engineStats.length} محرك (أجاب منها ${okEngines.length}: ${okEngines.join("، ") || "—"}) → ${hits.length} نتيجة فريدة.`);
+    insights.push(`نُفّذ ${ran} استعلام دورك على ${engineStats.length} محرك (أجاب منها ${okEngines.length}: ${okEngines.join("، ") || "—"}) → ${hits.length} نتيجة فريدة.`);
     insights.push(`قُرئت ${readCount} صفحة نتيجة فعلياً؛ ذُكر الهدف حرفياً في ${pagesWithTerm.length} صفحة${rows.filter((r) => r.verified_by === "page").length ? ` (منها ${rows.filter((r) => r.verified_by === "page").length} أُكّدت بقراءة الصفحة رغم غيابه عن مقتطف المحرك)` : ""}.`);
     for (const r of pagesWithTerm.slice(0, 6)) {
       const p = r.page!;
@@ -465,7 +522,8 @@ const webSearch: ModuleDef = {
     ];
 
     const base = {
-      queries: qs.map((x) => x.q),
+      text_intel: mined.intel,
+      queries: qs.slice(0, nQueries).map((x) => x.q),
       engines: used,
       engine_stats: engineStats,
       total: hits.length,
@@ -1714,6 +1772,7 @@ const imageOsint: ModuleDef = {
     }
 
     // مطابقة البصمة البصرية مع بقية الصور في التحقيق
+    const myPrint = fp && !fp.uniform ? await imagePrint(bytes) : null;
     const visualMatches: { entityId: number; url: string; distance: number; similarity: string }[] = [];
     if (fp && !fp.uniform) {
       const prevResults = await ctx.resultsOf("image_osint");
@@ -1725,11 +1784,31 @@ const imageOsint: ModuleDef = {
           visualMatches.push({ entityId: pr.entityId, url: pd.url, distance: 0, similarity: "100% (تطابق بايت حرفي)" });
         } else if (pd.dhash) {
           const dist = dHashDistance(fp.dhash, pd.dhash);
-          if (dist <= 9) {
-            const pct = Math.round(((64 - dist) / 64) * 100);
-            visualMatches.push({ entityId: pr.entityId, url: pd.url, distance: dist, similarity: `${pct}% (تطابق بصري عبر dHash Δ=${dist})` });
-          }
+          const pct = dist <= 9 ? await confirmSame(myPrint, pd.url, ctx.signal) : null;
+          if (pct != null) visualMatches.push({ entityId: pr.entityId, url: pd.url, distance: dist, similarity: `${pct}% (الصورة نفسها)` });
         }
+      }
+    }
+
+    // حسابات أخرى في التحقيق تستخدم الصورة نفسها ← رابط تأكيد بينها (كان يُعرض كرقم فقط ولا يتفرّع)
+    const sameImageAccounts: { type: string; value: string; platform: string; distance: number }[] = [];
+    if (fp && !fp.uniform) {
+      const trusted = ctx.entity.depth === 0 || ctx.entity.data?.corroborated === true;
+      const all = await ctx.allEntities();
+      const mineCanon = canonicalImageUrl(url);
+      const platformOf = (e: { type: string; value: string; data: Record<string, unknown> }) => String(e.data?.platform ?? classifyUrl(e.value)?.platform ?? e.type);
+      const owners = new Set(all.filter((e) => typeof e.data?.avatar === "string" && canonicalImageUrl(String(e.data.avatar)) === mineCanon).map(platformOf));
+      for (const e of all) {
+        if (!(e.type === "account" || e.type.endsWith("_account") || e.type === "youtube_channel")) continue;
+        const dh = typeof e.data?.avatarDhash === "string" ? (e.data.avatarDhash as string) : null;
+        if (!dh || (typeof e.data?.avatar === "string" && canonicalImageUrl(String(e.data.avatar)) === mineCanon)) continue;
+        const dist = dHashDistance(fp.dhash, dh);
+        // نفس المنصة = غالباً الصورة الافتراضية لها
+        if (dist > 6 || owners.has(platformOf(e))) continue;
+        const pct = await confirmSame(myPrint, String(e.data?.avatar ?? ""), ctx.signal);
+        if (pct == null) continue;
+        sameImageAccounts.push({ type: e.type, value: e.value, platform: platformOf(e), distance: dist });
+        cands.push({ type: e.type, value: e.value, relation: `يستخدم الصورة الشخصية نفسها (${pct}%)`, confidence: 84, origin: "link", corroborated: trusted || undefined, data: { image_match: { similarity: pct, distance: dist, source_image: url }, ...(trusted ? { corroboration_reasons: [`الصورة الشخصية مطابقة بصرياً لصورة حساب مؤكّد (${pct}%)`] } : {}) } });
       }
     }
 
@@ -1749,6 +1828,7 @@ const imageOsint: ModuleDef = {
         dhash: fp && !fp.uniform ? fp.dhash : null,
         ahash: fp && !fp.uniform ? fp.ahash : null,
         visual_matches_in_investigation: visualMatches,
+        accounts_with_same_image: sameImageAccounts,
         last_modified: r.headers.get("last-modified"),
         exif: flat,
         has_exif: Object.keys(flat).length > 0,

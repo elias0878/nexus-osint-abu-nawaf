@@ -14,6 +14,8 @@ import { parsePhoneNumberFromString } from "libphonenumber-js";
 import { classifyUrl } from "@/lib/detect";
 import { loadEngineBlocks, persistEngineBlock, recordEngineSuccess, recordEngineUse } from "./module-stats";
 import { geoHttp } from "./relay";
+import { countryHints } from "./phone-miner";
+import { mineText } from "./text-miner";
 import { extractEmails, extractPhones, extractUrls, hostOf, http, isGarbageText, LOGIN_WALL_RE, normAr, parsePage, readerFetch, toAsciiDigits } from "./util";
 
 export interface SearchHit {
@@ -23,7 +25,7 @@ export interface SearchHit {
   engine: string;
 }
 
-export type EngineId = "x_realtime" | "yahoo_jp" | "seznam" | "naver" | "mwmbl" | "brave" | "duckduckgo" | "ddg_lite" | "bing" | "serpapi" | "google_cse" | "searxng";
+export type EngineId = "x_realtime" | "yahoo_jp" | "seznam" | "naver" | "mwmbl" | "brave" | "duckduckgo" | "ddg_lite" | "bing" | "serpapi" | "google_cse" | "searxng" | "so360" | "yandex_images";
 
 export const ENGINE_LABELS: Record<EngineId, string> = {
   x_realtime: "X عبر Yahoo Realtime",
@@ -38,6 +40,8 @@ export const ENGINE_LABELS: Record<EngineId, string> = {
   serpapi: "Google (SerpAPI)",
   google_cse: "Google CSE",
   searxng: "SearXNG",
+  so360: "360 Search",
+  yandex_images: "Yandex Images (بحث عكسي بالصورة)",
 };
 
 const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -77,7 +81,9 @@ export function tripEngine(id: EngineId, reason: string, minutes = 10) {
 }
 function checkStatus(id: EngineId, status: number, body = "") {
   if (status === 429 || status === 403 || status === 202 || /captcha|unusual traffic|are you a robot|anomaly/i.test(body.slice(0, 4000))) {
-    trip(id, status === 200 ? "تحدٍّ آلي" : `HTTP ${status}`);
+    // حدّ الدقيقة لا يوقف أفضل فهرس عشر دقائق (ولا يُثبَّت في القاعدة لبقية النسخ)
+    if (id === "yahoo_jp" && status === 429) breaker.set(id, { until: Date.now() + 45_000, reason: "حد الدقيقة" });
+    else trip(id, status === 200 ? "تحدٍّ آلي" : `HTTP ${status}`);
     throw new EngineBlocked(`${ENGINE_LABELS[id]}: HTTP ${status}${status === 200 ? " (تحدٍّ آلي)" : ""}`);
   }
   if (status < 200 || status >= 300) throw new Error(`${ENGINE_LABELS[id]}: HTTP ${status}`);
@@ -92,11 +98,21 @@ const clean = (s: string) => s.replace(/\s+/g, " ").trim();
 
 /* ------------------------------------------ المحركات ------------------------------------------ */
 
+/** Yahoo! Japan أفضل فهرس متاح ويحدّ العنوان عند الدفعات المتزامنة (429): دور واحد بفاصل قصير بين الطلبات */
+let yahooNext = 0;
+async function yahooTurn(signal: AbortSignal) {
+  const wait = yahooNext - Date.now();
+  yahooNext = Math.max(Date.now(), yahooNext) + 700;
+  if (wait > 0) await new Promise((res) => setTimeout(res, Math.min(wait, 12_000)));
+  if (signal.aborted) throw new Error("أُلغي");
+}
+
 /** Yahoo! Japan — نتائج فهرس Google دون مفتاح، يحترم علامات الاقتباس، روابط مباشرة */
-export async function yahooJpSearch(q: string, pages: number, signal: AbortSignal): Promise<SearchHit[]> {
+export async function yahooJpSearch(q: string, pages: number, signal: AbortSignal, term = ""): Promise<SearchHit[]> {
   await guard("yahoo_jp");
   const out: SearchHit[] = [];
   for (let p = 0; p < Math.max(1, Math.min(pages, 3)); p++) {
+    await yahooTurn(signal);
     const r = await geoHttp(`https://search.yahoo.co.jp/search?p=${encodeURIComponent(q)}&ei=UTF-8${p ? `&b=${p * 10 + 1}` : ""}`, { timeout: 14000, signal, trusted: true, headers: HTML_HEADERS, maxBytes: 2_500_000 });
     checkStatus("yahoo_jp", r.status, r.text.includes("sw-Card") ? "" : r.text);
     const $ = cheerio.load(r.text);
@@ -111,7 +127,8 @@ export async function yahooJpSearch(q: string, pages: number, signal: AbortSigna
       out.push({ title, url: href, snippet, engine: "yahoo_jp" });
       n++;
     });
-    if (n < 5) break;
+    // الصفحة الثانية تستحق الطلب فقط إن كانت الأولى مليئة بذكر الهدف فعلاً (وإلا أسقط Google الاقتباس وبقيتها عشوائي)
+    if (n < 5 || (term && out.filter((h) => mentionsTerm(`${h.title} ${h.snippet} ${decodeURIComponentSafe(h.url)}`, term)).length < 5)) break;
   }
   return out;
 }
@@ -182,9 +199,39 @@ function genericSerp($: cheerio.CheerioAPI, engineHost: RegExp, engine: string):
 
 export async function naverSearch(q: string, signal: AbortSignal): Promise<SearchHit[]> {
   await guard("naver");
-  const r = await http(`https://search.naver.com/search.naver?query=${encodeURIComponent(q)}`, { timeout: 14000, signal, trusted: true, headers: HTML_HEADERS, maxBytes: 3_000_000 });
+  // where=web = نتائج الويب وحدها (الصفحة العامة تخلطها بإعلانات ومدونات كورية)
+  const r = await http(`https://search.naver.com/search.naver?where=web&query=${encodeURIComponent(q)}`, { timeout: 14000, signal, trusted: true, headers: HTML_HEADERS, maxBytes: 3_000_000 });
   checkStatus("naver", r.status, r.text);
-  return genericSerp(cheerio.load(r.text), /(^|\.)(naver\.com|naver\.net|pstatic\.net|navercorp\.com|nid\.naver\.com)$/i, "naver").slice(0, 40);
+  const $ = cheerio.load(r.text);
+  const own = /(^|\.)(naver\.com|naver\.net|pstatic\.net|navercorp\.com|nid\.naver\.com)$/i;
+  const by = new Map<string, string[]>();
+  $("a[data-heatmap-target]").each((_, el) => {
+    const t = $(el).attr("data-heatmap-target") ?? "";
+    const href = $(el).attr("href") ?? "";
+    if (!/^\.?link$/.test(t) || !/^https?:\/\//i.test(href) || own.test(hostOf(href))) return;
+    const text = clean($(el).text().replace(/새 창 열림/g, ""));
+    const list = by.get(href) ?? [];
+    if (text && !list.includes(text)) list.push(text);
+    by.set(href, list);
+  });
+  const out = [...by.entries()].filter(([, t]) => t.length).map(([url, t]) => ({ title: t[0].slice(0, 200), url, snippet: t.slice(1).join(" — ").slice(0, 500), engine: "naver" }));
+  return (out.length ? out : genericSerp($, own, "naver")).slice(0, 40);
+}
+
+/** 360 (so.com) — فهرس مستقل جيد للمعرّفات واللاتيني، لا يفيد في العربية */
+export async function so360Search(q: string, signal: AbortSignal): Promise<SearchHit[]> {
+  await guard("so360");
+  const r = await http(`https://www.so.com/s?q=${encodeURIComponent(q)}`, { timeout: 12000, signal, trusted: true, headers: { ...HTML_HEADERS, "accept-language": "zh-CN,zh;q=0.8,en;q=0.7" }, maxBytes: 2_000_000 });
+  checkStatus("so360", r.status, r.text.includes("res-list") ? "" : r.text);
+  const $ = cheerio.load(r.text);
+  const out: SearchHit[] = [];
+  $("li.res-list").each((_, el) => {
+    const a = $(el).find("h3 a").first();
+    const href = a.attr("data-mdurl") || a.attr("href") || "";
+    if (!/^https?:\/\//i.test(href) || /(^|\.)(so\.com|360\.cn|360kan\.com)$/i.test(hostOf(href)) || out.some((x) => x.url === href)) return;
+    out.push({ title: clean(a.text()), url: href, snippet: clean($(el).find(".res-desc, .res-rich, .res-comm-con, p").first().text()).slice(0, 400), engine: "so360" });
+  });
+  return out;
 }
 
 /** Mwmbl — فهرس مفتوح بواجهة JSON (يقبل كلمات بلا اقتباس) */
@@ -203,28 +250,48 @@ export async function mwmblSearch(term: string, signal: AbortSignal): Promise<Se
     .map((x) => ({ url: x.url!, title: clean((x.title ?? []).map((t) => t.value).join("")), snippet: clean((x.extract ?? []).map((t) => t.value).join("")), engine: "mwmbl" }));
 }
 
+/** هل يرد المصطلح في النص؟ أرقام بأي فواصل · نص بتطبيع عربي (بلا اشتراط حدود كلمة) */
+export function mentionsTerm(blob: string, term: string): boolean {
+  if (!term) return true;
+  const d = toAsciiDigits(term).replace(/\D/g, "");
+  if (d.length >= 7 && /^[+\d\s().-]+$/.test(toAsciiDigits(term))) return toAsciiDigits(blob).replace(/[\s().\-\u00a0]/g, "").includes(d.slice(-9));
+  return normAr(blob).toLowerCase().includes(normAr(term).toLowerCase().replace(/^@/, "").trim());
+}
+
 /** Brave — يحترم الاقتباس؛ يحجب بعد عدد قليل من الطلبات → تباعد + قاطع دائرة */
 let braveNext = 0;
-export async function braveSearch2(q: string, signal: AbortSignal): Promise<SearchHit[]> {
+export async function braveSearch2(q: string, signal: AbortSignal, term = ""): Promise<SearchHit[]> {
   await guard("brave");
   const wait = braveNext - Date.now();
   if (wait > 15000) throw new Error("طابور Brave مزدحم — تخطٍّ");
   braveNext = Math.max(Date.now(), braveNext) + 2500;
-  if (wait > 0) await new Promise((res) => setTimeout(res, wait));
+  if (wait > 0) {
+    await new Promise((res) => setTimeout(res, wait));
+    await guard("brave"); // حُجب أثناء انتظار الدور
+  }
   const r = await http(`https://search.brave.com/search?q=${encodeURIComponent(q)}&source=web`, { timeout: 15000, signal, trusted: true, headers: HTML_HEADERS, maxBytes: 2_500_000 });
   checkStatus("brave", r.status, r.text);
   const $ = cheerio.load(r.text);
   const out: SearchHit[] = [];
+  const hidden: { hit: SearchHit; go: string }[] = [];
   $('div.snippet[data-type="web"]').each((_, el) => {
-    const href = $(el).find("a[href^='http']").first().attr("href") ?? "";
-    if (!href || /brave\.com$/i.test(hostOf(href))) return;
-    out.push({
-      title: clean($(el).find(".title, .search-snippet-title").first().text()),
-      url: href,
-      snippet: clean($(el).find(".generic-snippet .content, .snippet-description").first().text()),
-      engine: "brave",
-    });
+    const hit = { title: clean($(el).find(".title, .search-snippet-title").first().text()), url: "", snippet: clean($(el).find(".generic-snippet .content, .snippet-description").first().text()), engine: "brave" };
+    const direct = $(el).find("a[href^='http']").first().attr("href") ?? "";
+    if (direct && !/brave\.com$/i.test(hostOf(direct))) {
+      out.push({ ...hit, url: direct });
+      return;
+    }
+    // الروابط خلف /go/ : تُحلّ فقط للنتائج التي تذكر الهدف (كانت تُسقط كلها)
+    const go = $(el).find("a[href^='/go/']").first().attr("href") ?? "";
+    if (go && mentionsTerm(`${hit.title} ${hit.snippet} ${$(el).find("cite").first().text()}`, term)) hidden.push({ hit, go });
   });
+  await Promise.all(
+    hidden.slice(0, 8).map(async ({ hit, go }) => {
+      const g = await http(`https://search.brave.com${go}`, { timeout: 8000, signal, trusted: true, maxBytes: 200_000, headers: HTML_HEADERS }).catch(() => null);
+      const real = g?.text.match(/https?:\/\/(?![^"'<>\s]*(?:brave\.com|w3\.org))[^"'<>\s]+/)?.[0];
+      if (real) out.push({ ...hit, url: real.replace(/&amp;/g, "&") });
+    }),
+  );
   return out;
 }
 
@@ -307,6 +374,8 @@ export interface EngineStat {
   total: number;
   ms: number;
   error?: string;
+  /** نتائج أعادها المحرك بلا أي ذكر للهدف فأُسقطت */
+  off_topic?: number;
 }
 
 export interface MultiSearchOpts {
@@ -316,9 +385,17 @@ export interface MultiSearchOpts {
   signal: AbortSignal;
   /** المصطلح بلا اقتباس (لـ Mwmbl) */
   term: string;
+  /** صيغ أخرى مقبولة لإثبات الصلة (الاسم الظاهر…) */
+  altTerms?: string[];
   /** هل يُستدعى Mwmbl (مرة واحدة لكل كيان) */
   withMwmbl?: boolean;
+  /** محركات بعينها (للدوركات الفرعية: ما يفهم site: وOR وحدها) — توفير للطلبات والحصص */
+  only?: ReadonlySet<EngineId>;
 }
+
+/** محركات لا تلتزم بالاقتباس من عناوين الخوادم: دفعتها تُقبل فقط إن ذكرت الهدف فعلاً، وإلا فهي صفحات عشوائية تستهلك ميزانية القراءة */
+const LOOSE_ENGINES = new Set<EngineId>(["bing", "mwmbl", "so360", "naver"]);
+export const OPERATOR_ENGINES: ReadonlySet<EngineId> = new Set<EngineId>(["yahoo_jp", "brave", "duckduckgo", "serpapi", "google_cse", "searxng"]);
 
 export async function multiSearch(q: string, o: MultiSearchOpts): Promise<{ hits: SearchHit[]; stats: EngineStat[] }> {
   const jobs: [EngineId, () => Promise<SearchHit[]>][] = [];
@@ -326,14 +403,16 @@ export async function multiSearch(q: string, o: MultiSearchOpts): Promise<{ hits
   if (o.keys.GOOGLE_CSE_KEY && o.keys.GOOGLE_CSE_CX) jobs.push(["google_cse", () => cseSearch2(q, o.keys.GOOGLE_CSE_KEY, o.keys.GOOGLE_CSE_CX, o.signal)]);
   if (o.keys.SEARXNG_URL) jobs.push(["searxng", () => searxSearch2(o.keys.SEARXNG_URL, q, o.signal)]);
   if (o.useLocal || !jobs.length) {
-    jobs.push(["yahoo_jp", () => yahooJpSearch(q, o.pages, o.signal)]);
+    jobs.push(["yahoo_jp", () => yahooJpSearch(q, o.pages, o.signal, o.term)]);
     jobs.push(["seznam", () => seznamSearch(q, Math.min(o.pages, 2), o.signal)]);
     jobs.push(["naver", () => naverSearch(q, o.signal)]);
-    jobs.push(["brave", () => braveSearch2(q, o.signal)]);
+    jobs.push(["brave", () => braveSearch2(q, o.signal, o.term)]);
     jobs.push(["duckduckgo", () => ddgHtmlSearch(q, o.signal)]);
     jobs.push(["bing", () => bingSearch2(q, o.signal)]);
     if (o.withMwmbl && o.term.length >= 3) jobs.push(["mwmbl", () => mwmblSearch(o.term, o.signal)]);
+    if (o.withMwmbl && o.term.length >= 3 && !/[\u0600-\u06FF]/.test(o.term)) jobs.push(["so360", () => so360Search(q, o.signal)]);
   }
+  if (o.only) for (let i = jobs.length - 1; i >= 0; i--) if (!o.only.has(jobs[i][0])) jobs.splice(i, 1);
   const stats: EngineStat[] = [];
   const hits: SearchHit[] = [];
   await Promise.all(
@@ -341,10 +420,16 @@ export async function multiSearch(q: string, o: MultiSearchOpts): Promise<{ hits
       const t0 = Date.now();
       void recordEngineUse(id);
       try {
-        const r = (await fn()).filter((h) => h.url && !isGarbageText(`${h.title} ${h.snippet}`));
+        let r = (await fn()).filter((h) => h.url && !isGarbageText(`${h.title} ${h.snippet}`));
+        let dropped = 0;
+        if (LOOSE_ENGINES.has(id)) {
+          const rel = r.filter((h) => [o.term, ...(o.altTerms ?? [])].some((t) => mentionsTerm(`${h.title} ${h.snippet} ${decodeURIComponentSafe(h.url)}`, t)));
+          dropped = r.length - rel.length;
+          r = rel;
+        }
         if (r.length) void recordEngineSuccess(id); // نتائج حقيقية = المحرك يعمل (يسجّل ok=true في api_status)
         hits.push(...r);
-        stats.push({ engine: id, label: ENGINE_LABELS[id], status: r.length ? "ok" : "empty", total: r.length, ms: Date.now() - t0 });
+        stats.push({ engine: id, label: ENGINE_LABELS[id], status: r.length ? "ok" : "empty", total: r.length, ms: Date.now() - t0, ...(dropped ? { off_topic: dropped } : {}) });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         stats.push({ engine: id, label: ENGINE_LABELS[id], status: e instanceof EngineBlocked ? "blocked" : "error", total: 0, ms: Date.now() - t0, error: msg.slice(0, 140) });
@@ -378,6 +463,8 @@ export interface PageRead {
   mentions: string[];
   emails_near: string[];
   phones_near: string[];
+  /** النص المحيط بكل ذكر للهدف (للتنقيب: حسابات مسمّاة، بريد مموّه، هواتف محلية) — لا يُحفظ في النتيجة */
+  near_text?: string;
   emails: string[];
   phones: string[];
   socials: { platform: string; type: string; value: string; url: string; exact: boolean; relMe?: boolean }[];
@@ -388,6 +475,9 @@ export interface PageRead {
 }
 
 const ERROR_PAGE_RE = /(Ray ID|Error code 5\d\d|Attention Required! \| Cloudflare|Just a moment\.\.\.|Checking your browser|Access denied|403 Forbidden|404 Not Found|Page not found|This page (?:isn't|is not) available|Something went wrong, but don.t fret|verify you are human|Enable JavaScript and cookies to continue)/i;
+
+/** نصوص واجهة لا محتوى: تظهر في كل صفحة من الموقع فتفسد مقاطع الدليل */
+const UI_CHROME_RE = /You signed (?:in|out) (?:with|in) another tab or window\.|You switched accounts on another tab or window\.|Reload to refresh your session\.|Dismiss alert|Skip to (?:main )?content|Instantly share code, notes, and snippets\.|انتقل إلى المحتوى|تخطي إلى المحتوى|(?:We use|This (?:site|website) uses) cookies[^.]{0,160}\.|Show hidden characters|This file contains (?:hidden or )?bidirectional Unicode text[^.]{0,260}\.(?: To review, open the file[^.]{0,120}\.)?|Learn more about bidirectional Unicode characters/gi;
 
 function escRe(s: string) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -470,9 +560,12 @@ export async function readSearchPage(url: string, term: string, kind: "phone" | 
   if (ERROR_PAGE_RE.test(text.slice(0, 3000))) {
     out.error = "صفحة خطأ/تحدٍّ آلي بدل المحتوى";
     out.via = "none";
+    out.title = undefined;
+    out.description = undefined;
     return out;
   }
   out.ok = true;
+  text = text.replace(UI_CHROME_RE, " ").replace(/\s+/g, " ");
   // مواضع ذكر الهدف + مقاطع السياق (مطابقة مُطبَّعة عربياً مع استقطاع المقاطع من النص الأصلي)
   const re = termPattern(term, kind);
   const normText = kind === "phone" ? toAsciiDigits(text) : normAr(text);
@@ -496,8 +589,11 @@ export async function readSearchPage(url: string, term: string, kind: "phone" | 
   out.mentions = windows.slice(0, 6).map(([a, b]) => `${a > 0 ? "…" : ""}${text.slice(a, b).trim()}${b < text.length ? "…" : ""}`);
   const near = windows.map(([a, b]) => text.slice(Math.max(0, a - 250), Math.min(text.length, b + 250))).join(" \n ");
   if (near) {
-    out.emails_near = extractEmails(near).slice(0, 8);
-    out.phones_near = extractPhones(near).slice(0, 6);
+    out.near_text = near.slice(0, 12_000);
+    const m = mineText(out.near_text, { kind: "page", countries: countryHints(out.near_text) });
+    const pick = (t: string) => m.findings.filter((f) => f.type === t && f.certainty >= 70).map((f) => f.value);
+    out.emails_near = [...new Set([...pick("email"), ...extractEmails(near)])].slice(0, 8);
+    out.phones_near = [...new Set([...pick("phone"), ...extractPhones(near)])].slice(0, 6);
   }
   const t = term.replace(/^@/, "").toLowerCase();
   const seen = new Set<string>();

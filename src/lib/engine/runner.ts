@@ -5,13 +5,14 @@ import { classifyUrl, detectType, normalizeEntity, ACCOUNT_TYPES } from "@/lib/d
 import { FOCUS_ORIGIN_LIST, resolveOptions, type InvOptions, type Scope } from "@/lib/types";
 import { classifyError, decodeDeep, decodeEntities, fingerprint } from "@/lib/format";
 import { RETENTION, retentionExpiry, type Retention } from "@/lib/roles";
-import { bioRareTokens, isNoiseValue, isPlatformSuggestionDenied, isSharedPlatformHost } from "./helpers";
+import { bioRareTokens, isHostOwned, isNoiseValue, mentionsAnchor, isPlatformSuggestionDenied, isSharedPlatformHost } from "./helpers";
 import { MODULES, MODULE_MAP } from "./registry";
+import { expandShortLinks, harvestModule, mergeCandidates } from "./text-miner";
 import { after } from "next/server";
 import { randomUUID } from "node:crypto";
 import type { AnchorProfile, Candidate, CtxEntity, ModuleCtx, ModuleDef, ModuleOutput, Origin } from "./types";
 import { bumpKeyUse } from "./key-usage";
-import { fetchAvatarDhash, getKeys, handleEntropy, hostOf, isBoilerplate, isGenericName, looksLikeRealName, pool } from "./util";
+import { fetchAvatarDhash, getKeys, handleEntropy, hostOf, isBoilerplate, isGenericHandle, looksLikeRealName, pool } from "./util";
 import { recordModuleStat, setToolsCooldown, toolsCoolingDown } from "./module-stats";
 import { gradeEntity } from "./admiralty";
 
@@ -65,6 +66,8 @@ interface RunState {
 export const SERVERLESS = Boolean(process.env.VERCEL || process.env.NEXUS_SERVERLESS);
 /** ميزانية الاستدعاء الواحد: بعدها يتوقف العمّال عن سحب عناصر جديدة ويُستكمل التحقيق في الاستدعاء التالي */
 const RUN_BUDGET_MS = SERVERLESS ? Number(process.env.NEXUS_RUN_BUDGET_SEC ?? 170) * 1000 : Number.POSITIVE_INFINITY;
+/** كم صورة منشور للهدف المؤكّد تُحلَّل بعمق (بحث عكسي + قراءة النص داخلها) في التحقيق الواحد */
+const PHOTO_LEADS = Number(process.env.NEXUS_PHOTO_LEADS ?? 6);
 const MAX_MODULE_SEC = Number(process.env.NEXUS_MAX_MODULE_SEC ?? 90);
 /** أقصى عدد جولات للحصاد التدريجي (قراءة دفعات متتالية من لقطات الأرشيف عبر الدفعات/الاستكمال) */
 const PARTIAL_MAX_ROUNDS = Number(process.env.NEXUS_PARTIAL_ROUNDS ?? 6);
@@ -337,6 +340,35 @@ async function pivotHandle(state: RunState, src: { id: number; type: string; val
   return true;
 }
 
+/**
+ * بذرة بلا معرّف (اسم/هاتف/بريد): إذا ظهر معرّف نادر واحد على منصتين مختلفتين في نتائجها فهو المعرّف المرجّح للهدف،
+ * فيُفحص على كل المنصات كمرشّح قوي. لا يُعدّ مؤكّداً ولا يدخل مرساة الهوية.
+ */
+async function agreementPivot(state: RunState, src: { id: number; type: string; value: string; depth: number }, rel: number): Promise<void> {
+  const { opts } = state;
+  if (!opts.pivotHandles || state.handles.size || src.depth + 1 > opts.maxDepth || state.total >= opts.maxEntities || (state.counts.agreement ?? 0) >= 2) return;
+  const h = pivotableHandle(src.type, src.value)?.toLowerCase();
+  if (!h || handleEntropy(h) < 55) return;
+  const platformOf = (type: string, value: string) => (type === "account" ? hostOf(value) : type);
+  const rows = await db.select({ id: entities.id, type: entities.type, value: entities.value }).from(entities).where(and(eq(entities.investigationId, state.id), eq(entities.ignored, false)));
+  const twin = rows.find((r) => r.id !== src.id && ACCOUNT_TYPES.has(r.type) && platformOf(r.type, r.value) !== platformOf(src.type, src.value) && pivotableHandle(r.type, r.value)?.toLowerCase() === h);
+  const un = normalizeEntity("username", h);
+  if (!twin || state.blocked?.has(un.key)) return;
+  const conf = Math.max(62, Math.min(74, rel + 8));
+  const why = `المعرّف «${h}» ظهر على منصتين (${twin.type} و${src.type}) في نتائج البحث عن الهدف`;
+  const ins = await db
+    .insert(entities)
+    .values({ investigationId: state.id, type: "username", value: un.value, key: un.key, depth: src.depth + 1, status: "pending", sourceModule: "pivot", confidence: conf, data: { corroborated: false, provisional: true, provisional_hop: 1, provisional_reason: why, relevance: conf, relevance_band: band(conf), relevance_reason: why, origin: "handle_match" } })
+    .onConflictDoNothing()
+    .returning({ id: entities.id });
+  if (!ins.length) return;
+  state.total++;
+  state.counts.agreement = (state.counts.agreement ?? 0) + 1;
+  state.counts.accounts = (state.counts.accounts ?? 0) + 1;
+  for (const s of [src.id, twin.id]) await db.insert(edges).values({ investigationId: state.id, source: s, target: ins[0].id, relation: "المعرّف نفسه على منصتين", module: "pivot" }).onConflictDoNothing();
+  await addLog(state.id, "info", `🔀 ${why} — يُفحص على كل المنصات`);
+}
+
 const FOCUS_ORIGINS: Record<string, Set<Origin>> = Object.fromEntries(
   Object.entries(FOCUS_ORIGIN_LIST).map(([k, v]) => [k, new Set(v as Origin[])]),
 );
@@ -369,6 +401,8 @@ const band = (r: number) => (r >= 70 ? "high" : r >= 50 ? "medium" : "low");
 
 interface ParentRef {
   id: number;
+  type: string;
+  value: string;
   depth: number;
   relevance: number;
   corroborated: boolean;
@@ -386,6 +420,8 @@ async function loadCounters(id: number) {
     .from(entities)
     .where(and(eq(entities.investigationId, id), eq(entities.ignored, false)));
   const counts: Record<string, number> = {};
+  const [lead] = await db.select({ n: sql<number>`count(*)::int` }).from(entities).where(and(eq(entities.investigationId, id), sql`${entities.data}->>'photo_lead' = 'true'`));
+  if (lead?.n) counts.photo_leads = lead.n;
   for (const r of rows) {
     const k = r.data?.origin === "friend" ? "connections" : quotaKey(r.type);
     if (k) counts[k] = (counts[k] ?? 0) + 1;
@@ -407,6 +443,20 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
     state.suggestionsDropped = (state.suggestionsDropped ?? 0) + 1;
     return "dropped";
   }
+  // حسابات المنصة المضيفة وبريدها في صفحة الملف ليست للهدف
+  if (!manual && cand.origin !== "self" && isHostOwned(parent, { type: cand.type, value: raw })) {
+    state.noiseDropped = (state.noiseDropped ?? 0) + 1;
+    return "dropped";
+  }
+  // منع الانجراف: نتائج البحث حول حساب/اسم/صفحة لم يثبت ارتباطها بالهدف هي عن شخص آخر ما لم تذكر الهدف نفسه
+  const looseWord = parent.type === "keyword" && !/\s/.test(parent.value.trim()) && parent.value.length < 9; // «Gae»: كلمة عامة لا بصمة
+  if (!manual && ((!parent.corroborated && !parent.provisional) || looseWord) && parent.depth > 0 && (cand.origin === "search" || cand.origin === "handle_match") && !/^(?:phone|email|ip|crypto|image)/.test(parent.type)) {
+    const ev = cand.data?.evidence as { quote?: string; url?: string } | undefined;
+    if (!mentionsAnchor(state.anchor, raw, cand.label, ev?.quote, ev?.url, cand.data?.page_title)) {
+      state.dropped++;
+      return "dropped";
+    }
+  }
   if (cand.type === "location" && /^(null|undefined|n\/a|-|none|earth|worldwide|global|internet)$/i.test(raw)) return "dropped";
   // فلتر الضجيج المركزي: أصول واجهات المنصات/جدران الدخول/روابط الفحص — لا تدخل البيانات أبداً
   if (!manual && isNoiseValue(cand.type, raw)) {
@@ -416,7 +466,7 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
   // علامة تجارية/منصة ككيان تلقائي = ضجيج تسرّب (تذييلات صفحات المنصات: facebook.com/roblox…) — البذرة اليدوية تبقى مسموحة
   {
     const htest = raw.replace(/^https?:\/\/[^/]+\//, "").replace(/^.*[/@]/, "").replace(/[/?#].*$/, "");
-    if (!manual && (ACCOUNT_TYPES.has(cand.type) || cand.type === "username") && htest && isGenericName(htest)) {
+    if (!manual && (ACCOUNT_TYPES.has(cand.type) || cand.type === "username") && htest && isGenericHandle(htest)) {
       state.noiseDropped = (state.noiseDropped ?? 0) + 1;
       return "dropped";
     }
@@ -438,10 +488,17 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
     return "dropped";
   }
 
+  // «Support Dan Abramov» في صفحات الدعم: الاسم بلا عبارة المنصة
+  if (cand.type === "name") raw = raw.replace(/^Support\s+(?=\p{Lu})/u, "").replace(/^Buy\s+(.{2,50}?)\s+a\s+coffee.*$/i, "$1").trim();
   const n = normalizeEntity(cand.type, raw);
   raw = n.value;
   if (!raw) return "dropped";
   const type = n.type;
+  // رابط صفحة قد يُطبَّع إلى حساب صاحبها (github.com/github/…): يُعاد فحص الاسم العام بعد التطبيع
+  if (!manual && type !== cand.type && ACCOUNT_TYPES.has(type) && isGenericHandle(raw.replace(/\/+$/, "").replace(/^.*[/@]/, ""))) {
+    state.noiseDropped = (state.noiseDropped ?? 0) + 1;
+    return "dropped";
+  }
   // ما حذفه المحقق (مع فروعه) لا يُعاد اكتشافه تلقائياً
   if (!manual && state.blocked?.has(n.key)) return "dropped";
 
@@ -525,15 +582,17 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
   const depth = parent.depth + 1;
   const processable = MODULES.some((m) => !m.post && m.accepts.includes(type));
   const archived = (type === "url" || type === "image") && /(^|\.)archive\.org$/.test(hostOf(raw));
-  // الصور لا تُشغَّل تلقائياً في الطابور إلا إذا طُلبت أو كانت صورة الهدف المباشرة لتسريع التحقيق
-  const isMediaLeaf = type === "image" && cand.data?.kind !== "avatar";
+  // الصور: صورة الملف تُحلَّل دائماً، ومعها عدد محدود من صور منشورات الهدف المؤكّد (بحث عكسي + نص داخل الصورة)، والبقية تُعرض فقط
+  const photoLead =
+    type === "image" && cand.data?.kind !== "avatar" && !manual && !archived && parentTrusted && (cand.origin === "media" || cand.origin === "self") && scope.collect.media && depthAllowed(depth, opts) && (state.counts.photo_leads ?? 0) < PHOTO_LEADS;
+  const isMediaLeaf = type === "image" && cand.data?.kind !== "avatar" && !photoLead;
   // P-01: لا استثناء يدوي للسقف — أبناء التشغيل اليدوي فوق السقف يصبحون «حد العمق» ويمكن تشغيلهم يدوياً بالاختيار
   // منع الانجراف: لا توسّع تلقائي عبر قفزتين غير مؤكّدتين متتاليتين (يبقى متاحاً للتشغيل اليدوي)
   const driftBlocked = !manual && !isCorr && !parentTrusted && !provisional && !(parent.provisional && (parent.provisionalHop ?? 1) < 2 && cand.origin !== "handle_match");
   // P-25: قفزة متخصص — كيان منصة وصل حد العمق → pending بدل leaf كي تُشغَّل وحداته المتخصصة فقط
   // P-33: حساب في حدّ العمق → تخصص لقراءة ملفه كاملاً من كل الوحدات المتاحة (name/bio/links/email…) — بلا فرع عام جديد
   const specialize = !depthAllowed(depth, opts) && depth === opts.maxDepth + 1 && (SPECIALIST_TYPES.has(type) || type === "account") && processable && !driftBlocked && !isConnection;
-  const status = isConnection || !processable || cand.terminal || archived || isMediaLeaf || driftBlocked ? "done" : !depthAllowed(depth, opts) ? (specialize ? "pending" : "leaf") : "pending";
+  const status = isConnection || !processable || (cand.terminal && !photoLead) || archived || isMediaLeaf || driftBlocked ? "done" : !depthAllowed(depth, opts) ? (specialize ? "pending" : "leaf") : "pending";
 
   const admiralty = gradeEntity({
     sourceModule: mod,
@@ -547,6 +606,7 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
   const data: Record<string, unknown> = {
     ...(decodeDeep(cand.data ?? {}) as Record<string, unknown>),
     ...(specialize ? { specialize: true } : {}),
+    ...(photoLead ? { photo_lead: true } : {}),
     corroborated: isCorr,
     admiralty: admiralty.code,
     admiralty_rel: admiralty.reliability,
@@ -574,6 +634,7 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
     isNew = true;
     state.total++;
     if (qk) state.counts[qk] = (state.counts[qk] ?? 0) + 1;
+    if (photoLead) state.counts.photo_leads = (state.counts.photo_leads ?? 0) + 1;
     if (isCorr) absorbIntoAnchor(state.anchor, type, raw, data);
   } else {
     const ex = await db
@@ -583,6 +644,22 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
       .limit(1);
     if (!ex.length) return "dropped";
     eid = ex[0].id;
+    // دليل جديد على كيان معروف (تطابق صورة / مقطع نص): يُثبَّت عليه بدل أن يضيع
+    {
+      const d0 = (ex[0].data ?? {}) as Record<string, unknown>;
+      const extra: Record<string, unknown> = {};
+      if (cand.data?.image_match && !d0.image_match) extra.image_match = cand.data.image_match;
+      if (cand.data?.evidence && !d0.evidence) extra.evidence = cand.data.evidence;
+      if (isCorr && strongEvidence) {
+        const prev = Array.isArray(d0.corroboration_reasons) ? (d0.corroboration_reasons as string[]) : [];
+        const add = (cand.data!.corroboration_reasons as string[]).filter((x) => !prev.includes(x));
+        if (add.length) extra.corroboration_reasons = [...prev, ...add].slice(0, 12);
+      }
+      if (Object.keys(extra).length && eid !== parent.id) {
+        await db.update(entities).set({ data: sql`${entities.data} || ${JSON.stringify(extra)}::jsonb` }).where(eq(entities.id, eid));
+        ex[0].data = { ...d0, ...extra };
+      }
+    }
     if (rel > ex[0].confidence || (isCorr && !ex[0].data?.corroborated) || (provisional && !ex[0].data?.provisional && !ex[0].data?.corroborated)) {
       const nextRel = Math.max(rel, ex[0].confidence);
       const upgradingFriend = isCorr && ex[0].data?.origin === "friend";
@@ -632,6 +709,7 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
       await addLog(state.id, "info", `⏸ تشعب مؤجَّل (${dec.reason}): ${type} ${raw}`.slice(0, 160));
     }
   }
+  if (isNew && !isCorr && !manual && ACCOUNT_TYPES.has(type) && !["engage", "friend", "infra"].includes(String(cand.origin))) await agreementPivot(state, { id: eid, type, value: raw, depth }, rel).catch(() => {});
   return isNew ? "new" : "dup";
 }
 
@@ -827,6 +905,8 @@ async function runModuleOnEntity(state: RunState, mod: ModuleDef, row: CtxEntity
   const parent: ParentRef = {
     publicFigure: publicFigure || Boolean(row.data?.public_figure),
     id: row.id,
+    type: row.type,
+    value: row.value,
     depth: row.depth,
     relevance: entityNowCorroborated ? Math.max(85, Number(row.data?.relevance ?? row.confidence ?? 100)) : Number(row.data?.relevance ?? row.confidence ?? 60),
     corroborated: entityNowCorroborated,
@@ -837,6 +917,32 @@ async function runModuleOnEntity(state: RunState, mod: ModuleDef, row: CtxEntity
   let fresh = 0;
   let kept = 0;
   if (out.ok) {
+    // منجم النصوص المركزي: كل سيرة/منشور/وصف/رسالة أخرجتها أي وحدة تُدقَّق مرة واحدة هنا ويتفرّع منها ما يستحق — مع مقطع الدليل
+    try {
+      const h = harvestModule(mod.id, row, out.data, out.candidates);
+      if (h) {
+        const { intel } = h;
+        out.candidates = h.candidates;
+        if (intel.short_links?.length && !state.cutoff && !state.stopped) {
+          out.candidates = mergeCandidates(out.candidates, await expandShortLinks(intel.short_links, { signal: state.controller.signal, trusted: entityNowCorroborated }));
+        }
+        if (intel.findings.length || intel.facts.length || intel.hashtags.length || intel.links.length) {
+          out.data = { ...(out.data as Record<string, unknown>), text_intel: intel };
+        }
+        // حقائق الهدف (عمر/عمل/دراسة/كنية) تُثبَّت على بطاقة الحساب نفسه
+        const facts = intel.facts.filter((f) => f.kind !== "invite");
+        if (facts.length && row.type !== "url" && row.type !== "domain") {
+          const prev = Array.isArray(row.data?.text_facts) ? (row.data.text_facts as { kind: string; value: string }[]) : [];
+          const merged = [...prev, ...facts.filter((f) => !prev.some((x) => x.kind === f.kind && x.value === f.value)).map((f) => ({ kind: f.kind, label: f.label, value: f.value, quote: f.quote.slice(0, 160) }))].slice(0, 24);
+          if (merged.length > prev.length) {
+            row.data = { ...row.data, text_facts: merged };
+            await db.update(entities).set({ data: sql`${entities.data} || ${JSON.stringify({ text_facts: merged })}::jsonb` }).where(eq(entities.id, row.id));
+          }
+        }
+      }
+    } catch (e) {
+      await addLog(state.id, "warn", `منجم النصوص: ${e instanceof Error ? e.message.slice(0, 140) : "خطأ"}`, mod.id);
+    }
     // P-32: كل معلومة تُستفاد — الاسم الظاهر والصورة من أي منصة يُحوَّلان إلى كيانات مستقلة (تُغطّي كل الوحدات التي ترقّع displayName/avatar)
     if (row.type !== "name" && row.type !== "username") {
       const dn = String(row.data?.displayName ?? "").trim();

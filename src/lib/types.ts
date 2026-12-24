@@ -115,7 +115,7 @@ export const DEFAULT_SCOPE: Scope = {
   // الافتراضي «متوازن» (2026-12-21): يجمع بين استخراج أوسع (أصل engage/archive) وضوابط الضجيج —
   // الوضع الصارم كان يُسقط معلّقين/مشاركات/إصابات موثّقة تحت العتبة 62 فتبدو الشجرة فقيرة
   focus: "balanced",
-  minRelevance: FOCUS_THRESHOLDS.strict,
+  minRelevance: FOCUS_THRESHOLDS.balanced,
   quotas: DEFAULT_QUOTAS,
   collect: DEFAULT_COLLECT,
   allowTypes: [],

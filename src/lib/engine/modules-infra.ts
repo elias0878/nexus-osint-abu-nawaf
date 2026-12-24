@@ -4,7 +4,7 @@ import { eq, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { edges, entities } from "@/db/schema";
 import { ACCOUNT_TYPES, classifyUrl } from "@/lib/detect";
-import { bioRareTokens, dedupeCandidates } from "./helpers";
+import { bioRareTokens, declaresIdentity, dedupeCandidates } from "./helpers";
 import { fail, ok, type Candidate, type ModuleDef } from "./types";
 import { dHashDistance, extractEmails, fetchAvatarDhash, getJson, handleEntropy, http, isBoilerplate, looksLikeRealName } from "./util";
 
@@ -374,6 +374,15 @@ const identityReport: ModuleDef = {
       }
     }
 
+    // «معلن» = أعلنه كيان مؤكّد نفسه (سيرته/روابطه/ملفه). رابط وُجد في خبر أو نتيجة بحث أو صفحة تحمل الصورة ليس إعلاناً،
+    // ولو كان مصدره «رابط» (كان كل رابط يُؤكَّد هنا فتصير حسابات الصحف والمنظمات حسابات للهدف)
+    const declared = new Set<number>(all.filter((e) => e.depth === 0 || e.data?.corroborated === true).map((e) => e.id));
+    const declaring = allEdges.filter((ed) => declaresIdentity(ed.module, ed.relation, originOf.get(ed.target)));
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const ed of declaring) if (declared.has(ed.source) && !declared.has(ed.target)) grew = Boolean(declared.add(ed.target));
+    }
+
     const accts = all.filter((e) => ACCOUNT_TYPES.has(e.type) && e.data?.origin !== "friend");
     // حساب البصمة البصرية dHash للصور الشخصية التي لم تُحسب بعد (بحد 25 حساباً لتجنب التأخير)
     const dhashByEntity = new Map<number, string>();
@@ -410,7 +419,7 @@ const identityReport: ModuleDef = {
         followers: Number(e.data.followers ?? 0) || 0,
         origin: String(e.data.origin ?? (e.depth === 0 ? "self" : "link")),
         // التفاعل (معلّق/مُشار إليه) والوسائط والبحث والأصدقاء ليست هوية للهدف — لا تُعدّ مؤكّدة افتراضياً
-        corroborated: Boolean(e.depth === 0 || e.data.corroborated === true || (e.data.origin && !["handle_match", "search", "friend", "engage", "media"].includes(String(e.data.origin)))),
+        corroborated: declared.has(e.id),
         reasons: Array.isArray(e.data.corroboration_reasons) ? [...(e.data.corroboration_reasons as string[])] : ([] as string[]),
         relevance: Number(e.data.relevance ?? e.confidence ?? 60),
       };

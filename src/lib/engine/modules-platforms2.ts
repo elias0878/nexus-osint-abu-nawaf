@@ -306,10 +306,24 @@ const instagramOsint: ModuleDef = {
     // 2) مقتطفات البحث المفهرسة لصفحة الملف نفسها
     let snippet: ReturnType<typeof parseIgCounts> | null = null;
     if (!user) {
-      const { braveSearch } = await import("./modules-web");
-      const hits = await braveSearch(`site:instagram.com "${h}"`, h, ctx.signal).catch(() => []);
+      const { multiSearch, OPERATOR_ENGINES } = await import("./search-engines");
+      const { hits } = await multiSearch(`site:instagram.com "${h}"`, { signal: ctx.signal, term: h, keys: ctx.keys, pages: 1, useLocal: true, only: OPERATOR_ENGINES });
       const own = hits.find((x) => classifyUrl(x.url)?.platform === "instagram" && classifyUrl(x.url)?.handle.toLowerCase() === h.toLowerCase());
+      // المنشورات المفهرسة للحساب نفسه: نصوصها تُنقَّب مثل أي منشور (إنستغرام يغلق قراءتها مباشرة)
+      const clean = (s: string) => s.replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+      const hx = h.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const mine = new RegExp(`\\(@${hx}\\)|(?:^|[-–—]\\s*)@?${hx} on [A-Z]`, "i");
+      const indexed = hits
+        .filter((x) => x !== own && /instagram\.com\/(?:[^/]+\/)?(?:p|reel|tv)\//i.test(x.url) && mine.test(clean(`${x.title} ${x.snippet}`)))
+        .slice(0, 12)
+        .map((x) => {
+          const d = clean(`${x.title} ${x.snippet}`).match(/\b(?:on|·)\s+([A-Z][a-z]+ \d{1,2}, \d{4})/)?.[1];
+          return { url: x.url, text: clean(`${x.title.replace(/^(?:Reel|Post|Photo|Video) (?:shared )?by .*$/i, "")} ${x.snippet}`), at: d && !Number.isNaN(Date.parse(d)) ? new Date(`${d} UTC`).toISOString() : undefined };
+        });
+      if (indexed.length) data.indexed_posts = indexed;
       if (own) {
+        own.title = clean(own.title);
+        if (own.snippet && !isBoilerplate(own.snippet) && !/^\d[\d.,KkMm]* Followers/.test(own.snippet)) data.biography = clean(own.snippet).slice(0, 400);
         const parsed = parseIgCounts(`${own.title} ${own.snippet}`);
         if (parsed.followers != null || parsed.name) {
           snippet = parsed;

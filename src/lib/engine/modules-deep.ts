@@ -9,6 +9,7 @@ import {
   urlToCandidate,
   markSuggested,
   activityProfile,
+  isDirectlyLinked,
 } from "./helpers";
 import { ghHeaders } from "./modules-social";
 import { fail, ok, type Candidate, type ModuleCtx, type ModuleDef } from "./types";
@@ -29,6 +30,7 @@ import {
   safeStr,
   type SshKeyInfo,
 } from "./util";
+import { undouble } from "./text-miner";
 
 function isUnverifiedCollision(ctx: ModuleCtx): boolean {
   if ((ctx.entity.confidence ?? 0) >= (ctx.opts.verifiedThreshold ?? 68)) return false;
@@ -452,6 +454,7 @@ const telegramOsint: ModuleDef = {
     if (!title) return fail("المعرّف غير مستخدم على تيليجرام", { handle: h, exists: false });
 
     const extra = $(".tgme_page_extra").first().text().trim();
+    $(".tgme_page_description br").replaceWith("\n");
     const bio = $(".tgme_page_description").first().text().trim();
     const avatar = $("img.tgme_page_photo_image").first().attr("src") || "";
     const verified = $(".verified-icon").length > 0;
@@ -480,7 +483,10 @@ const telegramOsint: ModuleDef = {
         const postNum = Number(postId.split("/")[1]);
         if (Number.isFinite(postNum) && (oldestNum === null || postNum < oldestNum)) oldestNum = postNum;
         // إصلاح v3: الاحتفاظ بنص المنشور حتى 2000 حرف للتعدين الكامل (لا يقتطع الروابط/الهواتف بآخر المنشور)
-        const text = msg.find(".tgme_widget_message_text").text().trim();
+        // العنصر الداخلي وحده (الصنف نفسه مكرّر على الحاوية فكان النص يتضاعف)، وكل <br> سطر حقيقي كي لا تلتصق المعرّفات بالكلمات
+        const body = msg.find(".js-message_text, .tgme_widget_message_text").filter((__, x) => $s(x).find(".tgme_widget_message_text").length === 0).first();
+        body.find("br").replaceWith("\n");
+        const text = undouble(body.text().replace(/[ \t]+/g, " ").replace(/ *\n */g, "\n").replace(/\n{3,}/g, "\n\n").trim());
         const at = msg.find("time").attr("datetime");
         const views = msg.find(".tgme_widget_message_views").text().trim();
         const fwdHref = msg.find(".tgme_widget_message_forwarded_from_name").attr("href") || "";
@@ -524,7 +530,7 @@ const telegramOsint: ModuleDef = {
     const avatarDhash = avatar.startsWith("http") ? await fetchAvatarDhash(avatar, ctx.signal) : null;
     const allPostLinks = messages.flatMap((m) => m.links);
     const corr =
-      ctx.entity.depth === 0 || ctx.entity.data?.origin !== "handle_match"
+      isDirectlyLinked(ctx.entity)
         ? { corroborated: true, reasons: ["هدف/رابط مباشر"] }
         : corroborateAgainstAnchor(ctx.anchor, {
             displayName: title,
@@ -690,7 +696,7 @@ const youtubeOsint: ModuleDef = {
 
     const avatarDhash = avatar ? await fetchAvatarDhash(avatar, ctx.signal) : null;
     const corr =
-      ctx.entity.depth === 0 || ctx.entity.data?.origin !== "handle_match"
+      isDirectlyLinked(ctx.entity)
         ? { corroborated: true, reasons: ["هدف/رابط مباشر"] }
         : corroborateAgainstAnchor(ctx.anchor, {
             displayName: title,
@@ -835,7 +841,7 @@ const blueskyOsint: ModuleDef = {
     const customDomainHandle = p.handle && !p.handle.endsWith(".bsky.social") ? p.handle : null;
 
     const corr =
-      ctx.entity.depth === 0 || ctx.entity.data?.origin !== "handle_match"
+      isDirectlyLinked(ctx.entity)
         ? { corroborated: true, reasons: ["هدف/رابط مباشر"] }
         : corroborateAgainstAnchor(ctx.anchor, {
             displayName: p.displayName,
@@ -961,7 +967,7 @@ const fediverseOsint: ModuleDef = {
     const allFieldUrls = fields.flatMap((f) => f.urls);
 
     const corr =
-      ctx.entity.depth === 0 || ctx.entity.data?.origin !== "handle_match"
+      isDirectlyLinked(ctx.entity)
         ? { corroborated: true, reasons: ["هدف/رابط مباشر"] }
         : corroborateAgainstAnchor(ctx.anchor, {
             displayName: acc.display_name,
@@ -1106,7 +1112,7 @@ const linkhubOsint: ModuleDef = {
     const avatarDhash = avatar ? await fetchAvatarDhash(avatar, ctx.signal) : null;
     const allUrls = extractedLinks.map((x) => x.url);
     const corr =
-      ctx.entity.depth === 0 || ctx.entity.data?.origin !== "handle_match"
+      isDirectlyLinked(ctx.entity)
         ? { corroborated: true, reasons: ["رابط معلن مباشرة"] }
         : corroborateAgainstAnchor(ctx.anchor, {
             displayName,

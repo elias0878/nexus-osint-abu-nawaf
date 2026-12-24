@@ -565,6 +565,57 @@ async function buildReportCore(id: number, o: ReportOpts): Promise<{ html: strin
     );
   }
 
+  // 8أ-2) ما استُخرج من النصوص (منشورات/سير/صفحات/بحث) مع المقطع الذي ورد فيه
+  {
+    type F = { type: string; value: string; how: string; quote: string; url?: string; at?: string; times: number; accepted: boolean; from: string; related_as?: string };
+    const agg = new Map<string, F & { sources: Set<string> }>();
+    const facts = new Map<string, { label: string; value: string; quote?: string; src: string }>();
+    for (const r of b.res) {
+      const ti = r.ok && r.data && typeof r.data === "object" ? ((r.data as Obj).text_intel as { findings?: F[]; facts?: { kind: string; label: string; value: string; quote?: string }[] } | undefined) : undefined;
+      if (!ti) continue;
+      const src = byId.get(r.entityId)?.value ?? r.module;
+      for (const f of ti.findings ?? []) {
+        if (!f.accepted) continue;
+        const k = `${f.type}:${f.value.toLowerCase()}`;
+        const ex = agg.get(k);
+        if (ex) ex.sources.add(src);
+        else agg.set(k, { ...f, sources: new Set([src]) });
+      }
+      for (const f of ti.facts ?? []) facts.set(`${f.kind}:${f.value}`, { label: f.label, value: f.value, quote: f.quote, src });
+    }
+    const rows = [...agg.values()].sort((x, y) => y.sources.size - x.sources.size || y.times - x.times).slice(0, 150);
+    if (rows.length || facts.size)
+      add("deep",
+        `مستخرج من نصوص المنشورات والسير والصفحات (${rows.length})`,
+        `${facts.size ? `<table class="kv">${[...facts.values()].slice(0, 30).map((f) => `<tr><th>${esc(f.label)}</th><td dir="auto">${esc(f.value)}<div class="mut sm">${esc(String(f.quote ?? "").slice(0, 160))}</div></td></tr>`).join("")}</table>` : ""}
+        ${rows.length ? `<table class="dt"><thead><tr><th>#</th><th>النوع</th><th>القيمة</th><th>كيف عُرف</th><th>المقطع الذي ورد فيه</th><th>المصدر</th></tr></thead><tbody>${rows.map((f, i) => `<tr><td>${i + 1}</td><td class="sm">${esc(typeL(f.type))}${f.related_as ? `<div class="mut sm">شخص مرتبط: ${esc(f.related_as)}</div>` : ""}</td><td dir="ltr">${esc(f.value)}</td><td class="sm">${esc(f.how)}</td><td class="sm" dir="auto">${esc(String(f.quote ?? "").slice(0, 260))}</td><td class="sm">${f.url ? link(f.url, [...f.sources][0]) : esc([...f.sources].join("، ").slice(0, 120))}${f.at ? `<div class="mut">${esc(f.at.slice(0, 10))}</div>` : ""}</td></tr>`).join("")}</tbody></table>` : ""}`,
+      );
+  }
+
+  // 8أ-3) البحث بالصورة نفسها: الحسابات والصفحات التي تحملها
+  const rev = b.res.filter((r) => r.module === "image_reverse" && r.ok && r.data && typeof r.data === "object" && (((r.data as Obj).matches as Obj[]) ?? []).length);
+  if (rev.length)
+    add("search",
+      `البحث بالصورة نفسها على الويب (${rev.length})`,
+      rev
+        .map((r) => {
+          const d = r.data as Obj;
+          const ins = (Array.isArray(d.insights) ? d.insights : []) as string[];
+          return `<h3><span dir="ltr">${link(String(d.url), String(d.url).slice(0, 90))}</span></h3>
+        ${ins.length ? `<ul>${ins.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
+        <table class="dt"><thead><tr><th>#</th><th>التطابق</th><th>الحساب أو الموقع</th><th>الصفحة</th><th>الكاتب والتاريخ</th><th>النص المجاور للصورة</th><th>بيانات تواصل في الصفحة</th></tr></thead><tbody>${((d.matches as Obj[]) ?? [])
+            .slice(0, 25)
+            .map((h, i) => {
+              const p = (h.page ?? {}) as Obj;
+              const ac = h.account as Obj | undefined;
+              return `<tr><td>${i + 1}</td><td>${esc(String(h.similarity ?? ""))}%</td><td class="sm">${esc(ac ? `${ac.is_post ? "منشور " : ""}${ac.platform}: ${ac.handle}` : String(h.domain))}</td><td class="sm">${link(String(h.url), String(p.title || h.title || h.url).slice(0, 90))}</td><td class="sm">${esc(String(p.author ?? "—"))}<div class="mut">${esc(String(p.published ?? "").slice(0, 10))}</div></td><td class="sm" dir="auto">${esc(String(p.caption || p.alt || "—").slice(0, 260))}</td><td class="sm" dir="ltr">${esc([...((p.emails as string[]) ?? []), ...((p.phones as string[]) ?? [])].slice(0, 6).join(" · ") || "—")}</td></tr>`;
+            })
+            .join("")}</tbody></table>
+        ${d.ocr_text ? `<p class="sm"><b>النص داخل الصورة:</b> <span dir="auto">${esc(String(d.ocr_text).slice(0, 700))}</span></p>` : ""}`;
+        })
+        .join(""),
+    );
+
   // 8ب) البحث المتقدم في محركات البحث: المحركات + ما قُرئ من صفحات النتائج
   const ws = b.res.filter((r) => r.module === "web_search" && r.ok && r.data && typeof r.data === "object" && Array.isArray((r.data as Obj).results));
   if (ws.length) {

@@ -3,11 +3,11 @@ import dns from "node:dns/promises";
 import net from "node:net";
 import * as cheerio from "cheerio";
 import { parsePhoneNumberFromString } from "libphonenumber-js/min";
-import type { CountryCode } from "libphonenumber-js";
 import { db } from "@/db";
 import { settings } from "@/db/schema";
 import { classifyUrl } from "@/lib/detect";
 import { SETTING_KEYS } from "@/lib/types";
+import { minePhones } from "./phone-miner";
 
 export const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
@@ -95,13 +95,15 @@ export interface HttpOpts {
   timeout?: number;
   headers?: Record<string, string>;
   method?: string;
-  body?: string;
+  body?: string | Uint8Array<ArrayBuffer>;
   maxBytes?: number;
   signal?: AbortSignal;
   /** السماح بالواجهات الموثوقة المعروفة دون استعلام DNS إضافي */
   trusted?: boolean;
   /** تعطيل الكاش المشترك لهذا الطلب (قراءات يجب أن تكون حيّة) */
   noCache?: boolean;
+  /** أولوية في طابور القارئ المشترك (البحث قبل قراءة الصفحات) */
+  gatePriority?: boolean;
   /** مهلة ذاكرة HTTP بالمللي ثانية: 0 = تجاوز الذاكرة · undefined = السلوك الافتراضي */
   cacheTtlMs?: number;
 }
@@ -115,12 +117,34 @@ export interface HttpRes {
   bytes?: Uint8Array;
 }
 
+/* قارئ r.jina.ai: 20 طلباً/دقيقة للعنوان بلا مفتاح، يتقاسمها بحث الويب وقراءة الصفحات. بلا تنظيم كانت القراءة
+ * تستهلكها فيُرفض البحث نفسه (429). نافذة منزلقة، ويُحجز جزء للبحث. JINA_API_KEY (مجاني) يرفع السقف. */
+const jinaSent: number[] = [];
+async function jinaTurn(o: HttpOpts): Promise<void> {
+  const cap = process.env.JINA_API_KEY ? 300 : 19;
+  const limit = o.gatePriority ? cap : Math.floor(cap * 0.7);
+  const until = Date.now() + (o.gatePriority ? 25_000 : 9_000);
+  for (;;) {
+    while (jinaSent.length && Date.now() - jinaSent[0] > 60_000) jinaSent.shift();
+    if (jinaSent.length < limit) {
+      jinaSent.push(Date.now());
+      return;
+    }
+    if (o.signal?.aborted || Date.now() > until) throw new Error("قارئ الصفحات مزدحم (حد الدقيقة)");
+    await new Promise((r) => setTimeout(r, 400));
+  }
+}
+
 export async function httpCore(url: string, o: HttpOpts = {}): Promise<HttpRes> {
   const timeout = o.timeout ?? 12000;
   let cur = url;
   const method = o.method ?? "GET";
+  // كوكيز التحويل (بوابات تضع كوكي ثم تعيد التوجيه إلى الرابط نفسه): بلا إعادتها يدور الطلب حتى «تحويلات كثيرة»
+  const jar = new Map<string, Map<string, string>>();
   for (let hop = 0; hop < 5; hop++) {
     if (!o.trusted) await assertPublicUrl(cur);
+    const isJina = cur.startsWith("https://r.jina.ai/");
+    if (isJina) await jinaTurn(o);
     // المهلة تبدأ عند الحصول على مقعد النطاق (لا أثناء الانتظار في الطابور) — وإلا انتهت طلبات الأرشيف
     // قبل أن تبدأ تحت الضغط وظهرت كـ«أرشيف مشغول»
     const res = await hostGate(new URL(cur).hostname, () => fetch(cur, {
@@ -133,9 +157,16 @@ export async function httpCore(url: string, o: HttpOpts = {}): Promise<HttpRes> 
         accept: "text/html,application/json;q=0.9,*/*;q=0.8",
         "accept-language": "en-US,en;q=0.9,ar;q=0.8",
         ...(o.headers ?? {}),
+        ...(isJina && process.env.JINA_API_KEY ? { authorization: `Bearer ${process.env.JINA_API_KEY}` } : {}),
+        ...(jar.get(new URL(cur).hostname)?.size ? { cookie: [o.headers?.cookie, ...[...jar.get(new URL(cur).hostname)!].map(([k, v]) => `${k}=${v}`)].filter(Boolean).join("; ") } : {}),
       },
     }));
     if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
+      const h = new URL(cur).hostname;
+      for (const c of res.headers.getSetCookie?.() ?? []) {
+        const m = c.match(/^\s*([^=;\s]+)=([^;]*)/);
+        if (m) jar.set(h, (jar.get(h) ?? new Map<string, string>()).set(m[1], m[2]));
+      }
       cur = new URL(res.headers.get("location") as string, cur).toString();
       continue;
     }
@@ -455,39 +486,11 @@ export function normAr(s: string): string {
     .replace(/ئ/g, "ي");
 }
 
+/** هواتف النص بكل صيغها (المحرّك في phone-miner)؛ يُستبعد ما رُجّح بلده تخميناً بلا أي سياق اتصال */
 export function extractPhones(text: string): string[] {
-  const set = new Set<string>();
-  const norm = toAsciiDigits(text);
-  // روابط wa.me المباشرة (مثال: wa.me/967771234567 أو api.whatsapp.com/send?phone=967771234567)
-  for (const m of norm.matchAll(/(?:wa\.me\/|whatsapp\.com\/send\?[^"'<>\s]*phone=)\+?([1-9]\d{7,14})(?=$|[\s<)"',.;!?،؛/&#])/gi)) {
-    const pn = parsePhoneNumberFromString(`+${m[1]}`);
-    if (pn && pn.isValid()) set.add(pn.number);
-  }
-  // نشترط صيغة دولية صريحة (+ أو 00) مع فاصل منطقي، ثم نتحقق بصرامة عبر libphonenumber-js
-  for (const m of norm.matchAll(/(?:^|[\s:(>"'،؛|\[])((?:\+|00)[1-9]\d[\d\s().\-]{6,16}\d)(?=$|[\s<)"',.;!?،؛|\]])/g)) {
-    const cleaned = m[1].replace(/[^\d+]/g, "").replace(/^00/, "+");
-    const digits = cleaned.replace(/\D/g, "");
-    if (digits.length < 9 || digits.length > 15) continue;
-    // استبعاد الأرقام المتكررة أو المتسلسلة الوهمية
-    if (/^(\d)\1{6,}$/.test(digits) || /1234567|0123456|9876543/.test(digits)) continue;
-    const pn = parsePhoneNumberFromString(cleaned.startsWith("+") ? cleaned : `+${cleaned}`);
-    if (pn && pn.isValid()) set.add(pn.number);
-  }
-  // الصيغ المحلية الشائعة في المنشورات العربية (متصلة أو بمسافات/شرطات: 077 123 4567 · 077-123-4567 · ٠٧٧١٢٣٤٥٦٧)
-  const LOCAL_CC: CountryCode[] = ["YE", "EG", "SA", "AE", "IQ", "QA", "KW", "OM", "BH", "JO", "LB", "SY", "SD", "LY", "PS", "MA", "DZ", "TN", "TR", "PK"];
-  for (const m of norm.matchAll(/(?:^|[\s:>("'،؛|\[])(0\d[\d\s\-]{7,13}\d)(?=$|[\s<)"',.;!?،؛|\]])/g)) {
-    const raw = m[1].replace(/[\s\-]/g, "");
-    if (raw.length < 9 || raw.length > 13) continue;
-    if (/^(\d)\1{6,}$/.test(raw) || /1234567|0123456|9876543/.test(raw)) continue;
-    for (const cc of LOCAL_CC) {
-      const pn = parsePhoneNumberFromString(raw, cc);
-      if (pn && pn.isValid()) {
-        set.add(pn.number);
-        break;
-      }
-    }
-  }
-  return [...set];
+  return minePhones(toAsciiDigits(text.replace(/&amp;/g, "&")))
+    .filter((p) => !p.guessed || p.cue)
+    .map((p) => p.e164);
 }
 
 export function extractCryptoAddresses(text: string): { type: "btc" | "eth" | "trx" | "ton" | "sol"; address: string }[] {
@@ -800,6 +803,10 @@ export function parsePage(html: string, base: string): PageInfo {
   }
 
   // نحتفظ بإيميلات وهواتف التذييل (المواقع الشخصية والشركات الصغيرة تضع بيانات التواصل هناك) قبل إزالة القوائم
+  // فاصل بين الكتل: ‎.text()‎ يلصق العناصر المتجاورة («info@site.orgquick») فيضيع البريد والهاتف والأسماء
+  const spaced = "p,div,li,td,th,tr,h1,h2,h3,h4,h5,h6,section,article,aside,main,ul,ol,dl,dt,dd,table,blockquote,figure,figcaption,address,label,button,a,option,time,pre";
+  $("br,hr").replaceWith("\n");
+  $(spaced).append(" ").prepend(" ");
   const footerText = $("footer, .site-footer, #footer").text().replace(/\s+/g, " ").trim().slice(0, 4000);
   // إزالة قوائم التنقل والتذييل العامة للموقع لمنع التقاط حسابات المنصة المضيفة بدلاً من الهدف
   $("nav, footer, header[role='banner'], .site-footer, .global-footer, #footer, [role='navigation']").remove();
@@ -912,7 +919,7 @@ const BRANDS =
   /^(snapchat|linktree|linktr\.?ee|beacons|bento|keybase|keybase\.io|telegram|instagram|facebook|tiktok|twitter|x|github|gitlab|codeberg|huggingface|hugging face|reddit|youtube|pinterest|twitch|medium|flickr|steam|steam community|substack|mastodon|dev community|dev\.to|hacker news|lichess|chess\.com|roblox|wattpad|giphy|launchpad|myanimelist|hackerrank|namemc|soundcloud|bandcamp|disqus|about\.me|gravatar|vimeo|behance|dribbble|deviantart|patreon|ko-fi|orcid|wikipedia|wikidata|stackoverflow|stack overflow|npmjs|npm|pypi|crates\.io|login|log in|sign up|sign in|register|just a moment|attention required|access denied|forbidden|page not found|not found|error|404|home|profile|user|account|unknown|anonymous|null|undefined|overview|repositories|contact|contact us|about|about us|welcome|official|example|example domain)$/i;
 
 const BOILERPLATE =
-  /make your link do more|is now on keybase|sign up (?:to|for) (?:x|twitter|instagram|facebook|tiktok|linkedin|pinterest|reddit|github|spotify|see|view|access|continue)|log ?in to (?:x|twitter|instagram|facebook|tiktok|linkedin|pinterest|reddit|continue|view|see)|create an account(?: or log in| to view| to continue)?|you can contact .* right away|view .* profile on|enable javascript|just a moment|checking your browser|attention required|cloudflare|access denied|page not found|doesn.t exist|does not exist|couldn.t find this account|specified profile could not be found|sorry, nobody on reddit|unless you.ve got a time machine|<!doctype|<html|listen to .* on soundcloud|see photos and videos from|final url:|accounts\/login|see everyday moments|authwall|log into facebook|is_from_rle|is one of the millions|join .* on roblox|explore the endless possibilities|learn languages by playing|scientifically proven to work|skip to content|autocomplete results are available/i;
+  /make your link do more|is now on keybase|sign up (?:to|for) (?:x|twitter|instagram|facebook|tiktok|linkedin|pinterest|reddit|github|spotify|see|view|access|continue)|log ?in to (?:x|twitter|instagram|facebook|tiktok|linkedin|pinterest|reddit|continue|view|see)|create an account(?: or log in| to view| to continue)?|you can contact .* right away|view .* profile on|enable javascript|just a moment|checking your browser|attention required|cloudflare|access denied|page not found|doesn.t exist|does not exist|couldn.t find this account|specified profile could not be found|sorry, nobody on reddit|unless you.ve got a time machine|<!doctype|<html|listen to .* on soundcloud|see photos and videos from|final url:|accounts\/login|see everyday moments|authwall|log into facebook|is_from_rle|is one of the millions|join .* on roblox|explore the endless possibilities|learn languages by playing|scientifically proven to work|is on snapchat!?\s*$|number one paste tool|learn about the latest cyber threats|chat with the best ai|by joining tumblr today|i'm on kik - my username|enjoy the videos and music you love|manage your professional identity|follow their code on github|هو واحد من الملايين|تعلّم اللغات عن طريق اللعب|discover \(and save!\) your own pins|connect with friends and the world around you|skip to content|autocomplete results are available/i;
 
 /* ---------- فحص صلة نتيجة البحث (مشترك بين web_search وddg_search وBrave) ---------- */
 /** نص ثنائي/تالف (مقتطفات ملفات PDF/XLSX تفهرسها المحركات) */
@@ -1014,6 +1021,12 @@ export function isBoilerplate(s: string | undefined | null): boolean {
   return !!s && BOILERPLATE.test(s);
 }
 
+/** معرّف حساب عام/علامة تجارية؟ — النقطة جزء طبيعي من معرّفات Instagram وTikTok وBluesky (ant.xo.je · sara.wais) فلا تُعدّ نطاقاً */
+export function isGenericHandle(h: string): boolean {
+  const v = h.trim().replace(/^@/, "").toLowerCase();
+  return v.length < 2 || v.length > 60 || BRANDS.test(v) || /^(https?:|www\.)/.test(v);
+}
+
 export function isGenericName(s: string, handle = ""): boolean {
   const v = s.trim();
   const low = v.toLowerCase();
@@ -1040,6 +1053,7 @@ export function looksLikeRealName(s: string): boolean {
   // الاسم الشخصي: من كلمتين حتى 6 كلمات (يدعم الأسماء العربية المركبة: محمد بن عبدالله بن سالم آل سعود)
   // الحرف المفرد مقبول كاختصار في نهاية الاسم (عربياً مثل «علي م» أو لاتينياً/روسياً مثل «Настя З»)
   if (words.length < 2 || words.length > 6) return false;
+  if (words.some((w) => /^(?:vs|versus|history|list|profile|gallery|portfolio|login|contact|homepage|overview|dashboard|documentation|download|privacy|policy|terms)$/i.test(w))) return false;
   if (
     words.some(
       (w, idx) =>

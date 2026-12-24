@@ -12,7 +12,10 @@ import {
   normAr,
 } from "./util";
 
-const SHORTENERS = /^(t\.co|bit\.ly|goo\.gl|tinyurl\.com|ow\.ly|buff\.ly|lnkd\.in|is\.gd|cutt\.ly|rb\.gy|shorturl\.at|rebrand\.ly|tiny\.cc|bl\.ink)$/i;
+const SHORTENERS = /^(t\.co|bit\.ly|goo\.gl|tinyurl\.com|ow\.ly|buff\.ly|lnkd\.in|is\.gd|v\.gd|cutt\.ly|cutt\.us|rb\.gy|shorturl\.at|rebrand\.ly|tiny\.cc|bl\.ink|t\.ly|s\.id|dub\.sh|amzn\.to|youtu\.be\.link|vm\.tiktok\.com|vt\.tiktok\.com|fb\.me|on\.fb\.me|spoti\.fi|surl\.li|bitly\.ws|shorter\.me|n9\.cl|u\.to|clck\.ru|qrco\.de|maps\.app\.goo\.gl)$/i;
+export function isShortener(url: string): boolean {
+  return SHORTENERS.test(hostOf(url)) && /^https?:\/\/[^/]+\/\S+/i.test(url);
+}
 
 const NOISE_DOMAINS =
   /^(google\.[a-z.]+|bing\.com|duckduckgo\.com|yahoo\.com|baidu\.com|yandex\.[a-z.]+|facebook\.com|fb\.com|fbcdn\.net|twitter\.com|x\.com|twimg\.com|youtube\.com|youtu\.be|ytimg\.com|ggpht\.com|instagram\.com|cdninstagram\.com|threads\.net|tiktok\.com|tiktokcdn\.com|github\.com|githubusercontent\.com|githubassets\.com|t\.me|telegram\.org|whatsapp\.com|wa\.me|signal\.me|w3\.org|schema\.org|ogp\.me|apple\.com|icloud\.com|microsoft\.com|live\.com|office\.com|play\.google\.com|docs\.google\.com|drive\.google\.com|forms\.gle|wikipedia\.org|wikimedia\.org|wikidata\.org|archive\.org|web\.archive\.org|cloudflare\.com|cdnjs\.cloudflare\.com|gstatic\.com|googleapis\.com|pinimg\.com|amazonaws\.com|cloudfront\.net|fastly\.net|jsdelivr\.net|unpkg\.com|gravatar\.com|wp\.com|wordpress\.org|creativecommons\.org|mozilla\.org|apache\.org|opensource\.org|mit\.edu|spdx\.org)$/i;
@@ -21,6 +24,8 @@ const NOISE_DOMAINS =
 const SHARED_PLATFORM_ROOTS = [
   "github.io",
   "gitlab.io",
+  "tangled.org",
+  "tangled.sh",
   "pages.dev",
   "vercel.app",
   "netlify.app",
@@ -148,7 +153,9 @@ export function urlToCandidate(
   if (NOISE_DOMAINS.test(h)) return null;
 
   // إن كان الرابط على استضافة/منصة مشتركة (مثل user.github.io أو buymeacoffee.com/user) نحتفظ بالرابط الكامل ولا نحوله إلى نطاق عام
-  if (isSharedPlatformHost(h)) {
+  // منصة غير معروفة لكن مسارها ملف مستخدم صريح (‎/@x ‏· ‎/danabra.mov ‏· ‎/did:plc:…) ← رابط الملف لا نطاق المنصة
+  const profilePath = /^https?:\/\/[^/]+\/(?:@[\w.-]{2,40}|did:plc:[a-z0-9]{20,}|[a-z0-9-]{2,30}\.(?:bsky\.social|[a-z]{2,12}))\/?(?:[?#].*)?$/i.test(url) && !/\.(?:html?|php|aspx?|jsp|pdf|xml|txt|json|png|jpe?g|gif|webp|svg|js|css|zip|mp[34])\/?(?:[?#].*)?$/i.test(url);
+  if (isSharedPlatformHost(h) || profilePath) {
     try {
       const u = new URL(url);
       const isUserSubdomain = SHARED_PLATFORM_ROOTS.some((r) => h !== r && h.endsWith(`.${r}`));
@@ -305,6 +312,133 @@ export function isPlatformSuggestionDenied(type: string, value: string): boolean
     .replace(/^@/, "")
     .replace(/[/?#].*$/, "");
   return PLATFORM_SUGGESTION_DENY.has(h);
+}
+
+const squashId = (x: string) => normAr(x).toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+
+/**
+ * حساب وصلنا إليه من رابط/سمة أعلنها الهدف. ما جاء من نتيجة بحث أو تطابق صورة أو إشارة عابرة يحتاج دليلاً مستقلاً
+ * (كان كل ما ليس «تطابق معرّف» يُعدّ مؤكّداً، فتصير نتائج البحث عن كلمة عامة حسابات للهدف)
+ */
+export function isDirectlyLinked(e: { depth: number; data?: Record<string, unknown> | null }): boolean {
+  if (e.depth === 0 || e.data?.corroborated === true) return true;
+  const o = e.data?.origin;
+  return !(o === "handle_match" || o === "search" || o === "engage" || o === "infra" || o === "friend" || o === "media" || o === "archive" || e.data?.image_match);
+}
+
+const NOT_DECLARING_MODULES = new Set(["image_reverse", "image_osint", "web_search", "ddg_search", "name_pivot", "username_enum", "wmn_enum", "pivot", "web_content", "dev_packages"]);
+/** هل العلاقة إعلان من صاحب الحساب نفسه (سيرة/حقل روابط/ملف) لا ذكر عابر أو اكتشاف بالبحث؟ */
+export function declaresIdentity(module: string | null | undefined, relation: string | null | undefined, targetOrigin: string | undefined): boolean {
+  if (!["self", "link", "archive"].includes(targetOrigin ?? "")) return false;
+  if (NOT_DECLARING_MODULES.has(String(module ?? ""))) return false;
+  return !/تفاعل|تعليق|علّق|معلّق|إشارة|صديق|متابِع|متابَع|مشروع|منظمة|جهة أخرى|شخص مرتبط|منشور|اقتراح|مشهور|مذكور|صاحب صفحة/.test(String(relation ?? ""));
+}
+
+/** حساب الموقع الناشر نفسه: @eggheadio في egghead.io، ‏@PodRocketpod في podrocket.logrocket.com، ‏@reactpodcast في changelog.com/reactpodcast */
+export function isSiteBrand(pageUrl: string, account: string): boolean {
+  const h = squashId(account.replace(/^https?:\/\/[^/]+\//, ""));
+  if (h.length < 4) return false;
+  let labels: string[] = [];
+  try {
+    const u = new URL(pageUrl);
+    labels = [...u.hostname.replace(/^www\./, "").split(".").slice(0, -1), u.pathname.split("/").filter(Boolean)[0] ?? ""].map(squashId);
+    if (h === squashId(u.hostname.replace(/^www\./, ""))) return true;
+  } catch {
+    return false;
+  }
+  return labels.some((l) => l.length >= 4 && (h.includes(l) || l.includes(h)));
+}
+
+/** بريد الموقع الناشر (support@egghead.io في egghead.io) لا بريد الهدف — إلا إن كان النطاق يحمل اسم الهدف نفسه */
+export function isPublisherMail(pageUrl: string, email: string, target: string): boolean {
+  const host = hostOf(pageUrl).replace(/^www\./, "");
+  const [local, dom] = email.toLowerCase().split("@");
+  if (!host || !dom || !(host === dom || host.endsWith(`.${dom}`) || dom.endsWith(`.${host}`))) return false;
+  const label = squashId(dom.split(".")[0]);
+  const t = squashId(target.split("@")[0]);
+  if (t.length >= 4 && (label.includes(t) || t.includes(label) || squashId(local).includes(t))) return false;
+  return /^(?:info|support|help|contact|admin|editor|editors|press|news|sales|hello|hi|team|office|security|abuse|privacy|legal|webmaster|noreply|no-reply|marketing|ads|jobs|careers|feedback|service|mail)\d*$/.test(local);
+}
+
+/** هل يشبه المعرّف اسم الشخص (dan_abramov2 ← Dan Abramov)؟ للأسماء اللاتينية فقط؛ null = لا يُحسم */
+export function handleFitsName(handle: string, name: string): boolean | null {
+  const toks = name.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").split(/[^\p{L}]+/u).filter((t) => t.length >= 3);
+  if (!toks.length || !/^[a-z\s.'-]+$/i.test(name.normalize("NFD").replace(/\p{M}/gu, ""))) return null;
+  if (/^UC[\w-]{22}$/.test(handle)) return null;
+  const h = squashId(handle.replace(/^https?:\/\/[^/]+\//, ""));
+  return toks.some((t, i) => (t.length >= 4 || i > 0) && h.includes(t));
+}
+
+/** هل يذكر النص أياً من معرّفات الهدف أو أسمائه المؤكّدة (بتجاهل الفواصل: ksa.hack01 = ksa_hack01)؟ */
+export function mentionsAnchor(anchor: { handles: Set<string>; names: Set<string> }, ...texts: unknown[]): boolean {
+  const text = texts.filter((x) => typeof x === "string").join(" ");
+  const hay = squashId(text);
+  if (!hay) return false;
+  for (const h of anchor.handles) {
+    const q = squashId(h);
+    if (q.length >= 5 ? hay.includes(q) : q.length >= 3 && new RegExp(`(?<![\\p{L}\\p{N}])${q}(?![\\p{L}\\p{N}])`, "iu").test(text)) return true;
+  }
+  for (const n of anchor.names) {
+    const q = squashId(n);
+    if (q.length >= 7 && /\s/.test(n.trim()) && hay.includes(q)) return true;
+  }
+  return false;
+}
+
+/** في صفحة ملف على منصة، روابط حسابات أخرى على المنصة نفسها هي متابَعون/مشاريع/قوائم لا حسابات أخرى لصاحبها */
+export function isSamePlatformPeer(pageUrl: string, social: { platform: string; value: string; relMe?: boolean }): boolean {
+  if (social.relMe) return false;
+  const page = classifyUrl(pageUrl);
+  const host = hostOf(pageUrl);
+  const plat = page?.platform ?? (/(^|\.)gist\.github\.com$/.test(host) ? "github" : "");
+  if (!plat || plat !== social.platform) return false;
+  const hv = squashId(social.value.replace(/^https?:\/\/[^/]+\//, ""));
+  return !squashId(pageUrl).includes(hv);
+}
+
+/**
+ * صفحة ملف على منصة (leakix.net/u/x · poe.com/profile/x) تعرض في إطارها حسابات المنصة نفسها وبريدها:
+ * «leak_ix» و«poe_platform» و«sec@leakix.net» تخص الموقع لا صاحب الملف. الموقع الشخصي (بلا اسم الهدف في المسار) لا تشمله القاعدة.
+ */
+export function isHostOwned(parent: { type: string; value: string }, cand: { type: string; value: string }): boolean {
+  if (parent.type !== "account" && parent.type !== "url") return false;
+  let host = "";
+  let segs: string[] = [];
+  try {
+    const u = new URL(parent.value);
+    host = u.hostname.replace(/^www\./, "").toLowerCase();
+    segs = u.pathname.split("/").filter(Boolean);
+  } catch {
+    return false;
+  }
+  if (parent.type === "url" && !/\/(?:u|user|users|profile|profiles|member|members|author|people|in|@[^/]+)\b/i.test(`/${segs.join("/")}`)) return false;
+  if (!segs.length) return false;
+  const parts = host.split(".");
+  const sld = (parts.length > 2 && parts[parts.length - 2].length <= 3 ? parts[parts.length - 3] : parts[parts.length - 2]) ?? "";
+  if (sld.length < 3) return false;
+  const sq = (x: string) => x.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  const owner = sq(segs[segs.length - 1]);
+  const own = sq(sld);
+  if (owner.includes(own)) return false; // معرّف الهدف نفسه يحوي اسم الموقع
+  if (cand.type === "email") {
+    const [local, dom] = cand.value.toLowerCase().split("@");
+    return Boolean(dom && (dom === host || host.endsWith(`.${dom}`) || dom.endsWith(`.${host}`)) && sq(local) !== owner);
+  }
+  if (cand.type === "domain") return cand.value.toLowerCase().replace(/^www\./, "") === host;
+  if (!(cand.type === "username" || cand.type === "account" || cand.type.endsWith("_account") || cand.type === "youtube_channel" || cand.type === "url")) return false;
+  let h = cand.value;
+  if (/^https?:/i.test(h)) {
+    try {
+      const u = new URL(h);
+      const p = u.pathname.split("/").filter(Boolean);
+      if (cand.type === "url" && (p.length > 2 || !/linkedin|facebook|instagram|twitter|x\.com|youtube|t\.me|discord|threads|reddit|github|tiktok/i.test(u.hostname))) return false;
+      h = p[p.length - 1] ?? "";
+    } catch {
+      return false;
+    }
+  } else if (h.includes("@") && !h.startsWith("@")) h = h.split("@")[0];
+  const x = sq(h);
+  return x === own || (x.startsWith(own) && /^(?:platform|app|apps|hq|official|com|io|net|org|team|support|help|inc|social|dev|status|news|global|ai|media|community)$/.test(x.slice(own.length))) || (x.endsWith(own) && /^(?:the|get|use|join|team|official|ask|hey|we|we_are|weare)$/.test(x.slice(0, -own.length)));
 }
 
 /** P-19: وسم مرشّح بأنه «اقتراح منصة» إن طابق قائمة المنع — يُسقطه المُشغّل ويُعدّه في الإحصاءات */
@@ -470,8 +604,10 @@ export function corroborateAgainstAnchor(
 /* ============================ فلتر الضجيج المركزي (يُطبَّق في admit لكل الوحدات) ============================ */
 
 /** أصول واجهات المنصات (شعارات/أيقونات/مؤشرات تحميل/أوسمة/بكسلات تتبّع) — ليست أدلة عن الهدف */
+/** خدمات واجهة تُحقن في كل موقع (لافتة الكوكيز، التحليلات، شبكات التوزيع) */
+const INFRA_DOMAIN_RE = /(?:^|\.)(?:cdn-cookieyes|cookieyes|cookielaw|onetrust|cookiebot|usercentrics|gstatic|googletagmanager|google-analytics|googleapis|doubleclick|cloudflareinsights|jsdelivr|unpkg|cdnjs|bootstrapcdn|fontawesome|hotjar|recaptcha|hcaptcha|gravatar|wp)\.(?:com|net|org|io)$/i;
 const ASSET_IMAGE_RE =
-  /(githubassets\.com|assets-cdn\.github\.com|github\.com\/images\/|static\.licdn\.com|media\.licdn\.com\/dms\/image\/.*company-logo|linkedin\.com\/(img|scds)\/|static\d*\.linkedin\.com|abs\.twimg\.com|abs-0\.twimg\.com|ton\.twimg\.com\/(tfw|tweetdeck)|ttv-static-metadata|static-cdn\.jtvnw\.net\/(ttv-static|ttv-boxart|jtv_user_pictures\/[^/]*-profile_banner-)|static\.xx\.fbcdn\.net\/rsrc\.php|fbstatic|instagram\.com\/static\/|static\.cdninstagram\.com\/rsrc|ssl\.gstatic\.com|www\.gstatic\.com|youtube\.com\/img\/|yt3\.ggpht\.com\/[^/]*=s\d{1,2}-|s\.ytimg\.com\/yts\/img|redditstatic\.com|pastebin\.com\/(i|themes)\/|cdn\.sstatic\.net|wikimedia\.org\/static|\/(spinners?|sprites?|emoji|emojis|icons?|favicons?|badges?|achievements|logos?|flags|placeholders?)\/|(^|[\/_\-.])(favicon|sprite|spinner|loader|loading|logo|placeholder|default[-_]?avatar|blank|spacer|pixel|tracker|1x1|transparent)([\/_\-.]|$)|\/tracker\.gif|\.svg(\?|$)|\.ico(\?|$))/i;
+  /default_open_graph|(githubassets\.com|assets-cdn\.github\.com|github\.com\/images\/|static\.licdn\.com|media\.licdn\.com\/dms\/image\/.*company-logo|linkedin\.com\/(img|scds)\/|static\d*\.linkedin\.com|abs\.twimg\.com|abs-0\.twimg\.com|ton\.twimg\.com\/(tfw|tweetdeck)|ttv-static-metadata|static-cdn\.jtvnw\.net\/(ttv-static|ttv-boxart|jtv_user_pictures\/[^/]*-profile_banner-)|static\.xx\.fbcdn\.net\/rsrc\.php|fbstatic|instagram\.com\/static\/|static\.cdninstagram\.com\/rsrc|ssl\.gstatic\.com|www\.gstatic\.com|youtube\.com\/img\/|yt3\.ggpht\.com\/[^/]*=s\d{1,2}-|s\.ytimg\.com\/yts\/img|redditstatic\.com|pastebin\.com\/(i|themes)\/|cdn\.sstatic\.net|wikimedia\.org\/static|\/(spinners?|sprites?|emoji|emojis|icons?|favicons?|badges?|achievements|logos?|flags|placeholders?)\/|(^|[\/_\-.])(favicon|sprite|spinner|loader|loading|logo|placeholder|default[-_]?avatar|blank|spacer|pixel|tracker|1x1|transparent)([\/_\-.]|$)|\/tracker\.gif|\.svg(\?|$)|\.ico(\?|$))/i;
 
 /** روابط لا تمثّل محتوى (جدران دخول/صفحات تسجيل/روابط فحص ومشاركة/محركات أرشفة كواجهة) */
 const NOISE_URL_RE =
@@ -481,6 +617,7 @@ export function isNoiseValue(type: string, value: string): string | null {
   const v = value.trim();
   if (type === "image" && ASSET_IMAGE_RE.test(v)) return "أصل واجهة منصة (شعار/أيقونة/تتبّع)";
   if ((type === "url" || type === "account") && NOISE_URL_RE.test(v)) return "رابط دخول/مشاركة/فحص — لا محتوى";
+  if (type === "domain" && INFRA_DOMAIN_RE.test(v)) return "خدمة واجهة مضمّنة في الموقع لا نطاق للهدف";
   if (type === "account" && /archive\.org\/wayback\//i.test(v)) return "رابط فحص أرشيف وليس حساباً";
   return null;
 }

@@ -19,6 +19,7 @@ import ReportBuilder from "@/components/ReportBuilder";
 import { categoryOf, type ReportCategory } from "@/lib/report-spec";
 import { ContentFeed } from "@/components/ContentFeed";
 import WebSearchView from "@/components/WebSearchView";
+import { EvidenceBox, ReverseImageView, TextIntelView } from "@/components/IntelViews";
 import { ConnectionsTable, type ConnAction } from "@/components/ConnectionsTable";
 import { Card, Modal, ConfirmTyped, askConfirm, CopyButton, Help, JsonBlock, RelBadge, StatusBadge, StatusHelpLine, fmtNum, relBand } from "@/components/ui";
 
@@ -69,7 +70,7 @@ interface SummaryT {
 
 const rel = (e: EntityDTO) => Number(e.data?.relevance ?? e.confidence);
 
-const HIDDEN_KEYS = new Set(["relevance", "relevance_band", "relevance_reason", "origin", "corroborated", "corroboration_reasons", "collision_warning", "orphan", "suggested_by_platform", "retyped"]);
+const HIDDEN_KEYS = new Set(["relevance", "relevance_band", "relevance_reason", "origin", "corroborated", "corroboration_reasons", "collision_warning", "orphan", "suggested_by_platform", "retyped", "evidence", "image_match", "text_facts"]);
 
 function Stat({ label, value, tone }: { label: string; value: number | string; tone?: "cyan" | "rose" | "amber" | "emerald" }) {
   const c =
@@ -250,6 +251,9 @@ export default function InvestigationPage() {
     url: string;
     matches: { entityId: number; url: string; reason: string }[];
     reverse_search: Record<string, string>;
+    web?: Record<string, unknown> | null;
+    web_error?: string;
+    loading?: boolean;
   } | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
@@ -524,18 +528,20 @@ export default function InvestigationPage() {
   };
 
   const findSimilarImages = async (url: string) => {
+    setSimModal({ url, matches: [], reverse_search: {}, loading: true });
     try {
       const d = await post("/api/images/similar", { investigationId: id, url });
-      setSimModal(d);
+      setSimModal((m) => (m?.url === url ? d : m));
     } catch {
+      setSimModal(null);
       say("تعذّر البحث عن مطابقات الصورة");
     }
   };
 
   const analyzeImage = async (e: EntityDTO) => {
     try {
-      const d = await post(`/api/investigations/${id}/entities`, { action: "run", ids: [e.id], modules: ["image_osint"] });
-      say(`تم تحليل الصورة وحساب بصمة dHash (${d.ran})`);
+      const d = await post(`/api/investigations/${id}/entities`, { action: "run", ids: [e.id], modules: ["image_osint", "image_reverse"] });
+      say(`حُلّلت الصورة وبُحث عنها على الويب (${d.ran})`);
       await load();
       setSelected([e.id]);
     } catch (er) {
@@ -1549,6 +1555,7 @@ export default function InvestigationPage() {
             {typeof one.data.collision_warning === "string" && (
               <div className="rounded-lg border border-amber-800/40 bg-amber-950/30 p-2 text-[11px] text-amber-300">⚠ {one.data.collision_warning}</div>
             )}
+            <EvidenceBox data={one.data} />
             {typeof one.data.relevance_reason === "string" && (
               <div className="rounded-lg bg-slate-950/60 p-2 text-[11px] text-slate-400">📌 {one.data.relevance_reason}</div>
             )}
@@ -1747,15 +1754,22 @@ export default function InvestigationPage() {
 
       {simModal && (
         <div className="fixed inset-0 z-50 grid place-items-center bg-black/70 p-4" onClick={() => setSimModal(null)}>
-          <div className="scroll-thin max-h-[85vh] w-full max-w-xl overflow-auto rounded-2xl border border-slate-700 bg-slate-950 p-4 text-xs" onClick={(e) => e.stopPropagation()}>
+          <div className="scroll-thin max-h-[85vh] w-full max-w-3xl overflow-auto rounded-2xl border border-slate-700 bg-slate-950 p-4 text-xs" onClick={(e) => e.stopPropagation()}>
             <div className="mb-2 flex items-center justify-between">
-              <b className="text-emerald-300">🔍 المطابقة البصرية (dHash) والبحث العكسي</b>
+              <b className="text-emerald-300">أين ظهرت هذه الصورة</b>
               <button onClick={() => setSimModal(null)} className="rounded border border-slate-700 px-2 hover:border-rose-400">
                 ✕
               </button>
             </div>
+            {simModal.loading ? (
+              <div role="status" className="mb-3 text-slate-400">يُبحث عن الصورة نفسها على الويب وتُقارن النتائج بها. قد يستغرق ذلك نحو نصف دقيقة.</div>
+            ) : simModal.web ? (
+              <div className="mb-3"><ReverseImageView d={simModal.web} /></div>
+            ) : (
+              <div className="mb-3 text-amber-300">تعذّر البحث على الويب: {simModal.web_error ?? "لم يستجب محرك الصور"}. جرّب الروابط أدناه.</div>
+            )}
             <div className="mb-2 font-bold text-slate-300">المطابقات داخل التحقيق ({simModal.matches.length}):</div>
-            {!simModal.matches.length ? (
+            {simModal.loading ? null : !simModal.matches.length ? (
               <div className="mb-3 text-slate-500">لم يُعثر على صور أخرى بنفس البصمة البصرية داخل هذا التحقيق.</div>
             ) : (
               <div className="mb-3 space-y-1.5">
@@ -1970,6 +1984,10 @@ function ResultView({ r, compact = false }: { r: ResultDTO; compact?: boolean })
 
       {r.module === "web_search" && (Array.isArray(d.results) || Array.isArray(d.engine_stats)) && <WebSearchView d={d} term={entityTerm} compact={compact} />}
 
+      {r.module === "image_reverse" && <ReverseImageView d={d} compact={compact} />}
+
+      {!!d.text_intel && <TextIntelView intel={d.text_intel} compact={compact} />}
+
       {r.module === "image_osint" && typeof d.url === "string" && (
         <div className="grid gap-2 sm:grid-cols-2">
           {d.reachable ? (
@@ -2015,14 +2033,14 @@ function ResultView({ r, compact = false }: { r: ResultDTO; compact?: boolean })
       {r.module !== "web_search" && r.module !== "username_enum" && <ContentFeed d={d} />}
 
       {!compact && (
-        <details open={!["username_enum", "web_search", "image_osint", "identity_report"].includes(r.module)}>
+        <details open={!["username_enum", "web_search", "image_osint", "image_reverse", "identity_report"].includes(r.module)}>
           <summary className="cursor-pointer text-[11px] text-slate-500">البيانات التفصيلية (JSON)</summary>
           <div className="mt-1">
             <JsonBlock data={stripState(r.data)} max={500} />
           </div>
         </details>
       )}
-      {compact && !["username_enum", "web_search", "image_osint", "identity_report"].includes(r.module) && <JsonBlock data={stripState(r.data)} max={220} />}
+      {compact && !["username_enum", "web_search", "image_osint", "image_reverse", "identity_report"].includes(r.module) && <JsonBlock data={stripState(r.data)} max={220} />}
     </div>
   );
 }

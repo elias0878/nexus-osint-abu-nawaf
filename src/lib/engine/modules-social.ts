@@ -12,6 +12,7 @@ import {
   isPlatformSuggestionDenied,
   textCandidates,
   urlToCandidate,
+  isSamePlatformPeer,
 } from "./helpers";
 import { fail, ok, type AnchorProfile, type Candidate, type ModuleCtx, type ModuleDef, type ModuleOutput } from "./types";
 import {
@@ -1781,7 +1782,7 @@ const socialActivity: ModuleDef = {
           fbCands.push(...textCandidates(pg.description ?? "", gate.corroborated ? 78 : 60, "link", "وصف صفحة الحساب"));
           for (const e of (pg.emails ?? []).slice(0, 5)) fbCands.push({ type: "email", value: e, relation: "بريد في صفحة الحساب", confidence: gate.corroborated ? 80 : 60, origin: "link" });
           for (const ph of (pg.phones ?? []).slice(0, 3)) fbCands.push({ type: "phone", value: ph, relation: "هاتف في صفحة الحساب", confidence: gate.corroborated ? 76 : 56, origin: "link" });
-          for (const s of (pg.socials ?? []).filter((x) => !(x as { suggested?: boolean }).suggested).slice(0, 10)) {
+          for (const s of (pg.socials ?? []).filter((x) => !(x as { suggested?: boolean }).suggested && !isSamePlatformPeer(url, x)).slice(0, 10)) {
             fbCands.push({ type: s.type, value: s.value, label: s.platform, relation: "حساب معلن في صفحة الحساب", confidence: gate.corroborated ? 78 : 58, origin: "link", data: { platform: s.platform, url: s.url } });
           }
           if (pg.ogImage) fbCands.push({ type: "image", value: pg.ogImage, label: "صورة الصفحة", relation: "صورة الحساب", confidence: 72, origin: "self", corroborated: gate.corroborated, data: { kind: "avatar", dhash: gate.patch.avatarDhash } });
@@ -1974,7 +1975,7 @@ const profileCard: ModuleDef = {
         if (pg.ogImage) cands.push({ type: "image", value: pg.ogImage, label: "og:image", relation: "صورة الصفحة", confidence: 62, origin: "media", terminal: true, data: { kind: "media" } });
         for (const e of pg.emails.slice(0, 5)) cands.push({ type: "email", value: e, relation: "بريد في الصفحة الشخصية", confidence: base, origin: "link" });
         for (const p of pg.phones.slice(0, 3)) cands.push({ type: "phone", value: p, relation: "هاتف في الصفحة الشخصية", confidence: base - 4, origin: "link" });
-        for (const s of pg.socials.filter((x) => !isPlatformOwn(x.url)).slice(0, 12)) {
+        for (const s of pg.socials.filter((x) => !isPlatformOwn(x.url) && !isSamePlatformPeer(url, x)).slice(0, 12)) {
           const suggested = Boolean((s as { suggested?: boolean }).suggested);
           cands.push({ type: s.type, value: s.value, label: s.platform, relation: suggested ? "اقتراح منصة (ليس جهة اتصال)" : "حساب معلن في الصفحة الشخصية", confidence: base, origin: "link", data: { platform: s.platform, url: s.url, ...(suggested ? { suggested_by_platform: true } : {}) } });
         }

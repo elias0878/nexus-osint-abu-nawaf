@@ -8,6 +8,7 @@ import { CATALOG_MODULES_1 } from "./modules-catalog";
 import { CATALOG_MODULES_2 } from "./modules-catalog2";
 import { ANALYTICS_MODULES } from "./modules-analytics";
 import { INTEL_V3_MODULES } from "./modules-intel-v3";
+import { IMAGE_MODULES } from "./modules-image";
 import { PLATFORM2_MODULES } from "./modules-platforms2";
 import { CONTENT_MODULES } from "./modules-content";
 import { SM_DEEP_MODULES } from "./modules-sm-deep";
@@ -70,6 +71,7 @@ const ORDER = [
   "url_harvest",
   "archive_harvest",
   "image_osint",
+  "image_reverse",
   "image_forensics",
   "identity_report",
   "alias_families",
@@ -77,7 +79,7 @@ const ORDER = [
   "tracker_correlator",
 ];
 
-export const MODULES: ModuleDef[] = [...SOCIAL_MODULES, ...DEEP_MODULES, ...NETWORK_MODULES, ...ARCHIVE_DEEP_MODULES, ...WEB_MODULES, ...INFRA_MODULES, ...CATALOG_MODULES_1, ...CATALOG_MODULES_2, ...PLATFORM2_MODULES, ...CONTENT_MODULES, ...SM_DEEP_MODULES, ...ANALYTICS_MODULES, ...INTEL_V3_MODULES].sort((a, b) => {
+export const MODULES: ModuleDef[] = [...SOCIAL_MODULES, ...DEEP_MODULES, ...NETWORK_MODULES, ...ARCHIVE_DEEP_MODULES, ...WEB_MODULES, ...INFRA_MODULES, ...CATALOG_MODULES_1, ...CATALOG_MODULES_2, ...PLATFORM2_MODULES, ...CONTENT_MODULES, ...SM_DEEP_MODULES, ...ANALYTICS_MODULES, ...INTEL_V3_MODULES, ...IMAGE_MODULES].sort((a, b) => {
   const ia = ORDER.indexOf(a.id);
   const ib = ORDER.indexOf(b.id);
   return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
