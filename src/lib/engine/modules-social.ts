@@ -656,21 +656,21 @@ const xProfile: ModuleDef = {
     const { user: u, missing } = await fxUserEx(h, ctx.signal);
     if (!u) {
       if (missing) {
-        // RC-2 (التحديث 2026-12-20): «غير متاح علناً» نتيجة موثّقة لا خطأ — تُسجَّل فارغة مع سبب ومسار تحقق يدوي،
-        // تماماً مثل snapchat_osint، فلا تُحتسب فشلاً ولا تُشغل إعادة محاولة عقيمة (سابقاً fail() = 80% أخطاء وهمية).
+        // «غير متاح علناً» ليس «لا نتائج»: نُسجّله غير متاح مع مسار تحقق يدوي، بلا إعادة محاولة عقيمة.
         return ok(
           {
             handle: h,
             exists: null,
-            empty: true,
-            empty_reason: "الحساب غير متاح علناً عبر الخدمات العامة (محمي/موقوف/محجوب عن الخادم) — لا يعني بالضرورة عدم الوجود",
+            unavailable: true,
+            outcome: "unavailable",
+            unavailable_reason: "الحساب غير متاح علناً عبر الخدمات العامة (محمي/موقوف/محجوب عن الخادم) — لا يعني بالضرورة عدم الوجود",
             manual_check: `https://x.com/${h}`,
           },
           [],
           { engine: "fxtwitter" },
         );
       }
-      return fail("تعذّر الوصول إلى خدمة X مؤقتاً (fxtwitter + syndication) — مهلة", { handle: h });
+      return ok({ handle: h, unavailable: true, outcome: "unavailable", unavailable_reason: "تعذّر الوصول إلى خدمات X العامة في هذه الدفعة؛ أُجّل بدلاً من إعادة المحاولة المكلفة", manual_check: `https://x.com/${h}` }, [], { engine: "fxtwitter" });
     }
 
     const av = fullAvatar(u.avatar_url);
@@ -774,8 +774,8 @@ const xOsint: ModuleDef = {
     }
     const h = ctx.entity.value;
     const [{ user: u, missing }, list] = await Promise.all([fxUserEx(h, ctx.signal), fxStatuses(h, Math.min(3, ctx.opts.searchPages + 1), ctx.signal)]);
-    if (missing) return ok({ empty: true, empty_reason: "ملف X غير متاح علناً — لا تغريدات قابلة للتحليل", manual_check: `https://x.com/${h}` }, [], { engine: "fxtwitter" });
-    if (!u && !list.length) return fail("تعذّر الوصول إلى خدمة X مؤقتاً — مهلة", { handle: h });
+    if (missing) return ok({ unavailable: true, outcome: "unavailable", unavailable_reason: "ملف X غير متاح علناً — لا تغريدات قابلة للتحليل", manual_check: `https://x.com/${h}` }, [], { engine: "fxtwitter" });
+    if (!u && !list.length) return ok({ handle: h, unavailable: true, outcome: "unavailable", unavailable_reason: "تعذّر الوصول إلى خدمات X العامة في هذه الدفعة؛ أُجّل التحليل", manual_check: `https://x.com/${h}` }, [], { engine: "fxtwitter" });
     const own = ownStatuses(h, list);
     const hist = hoursHistogram(own);
     const peak = hist.indexOf(Math.max(...hist));
@@ -852,7 +852,7 @@ const xMedia: ModuleDef = {
     }
     const h = ctx.entity.value;
     const [{ user: u, missing }, list] = await Promise.all([fxUserEx(h, ctx.signal), fxStatuses(h, Math.min(3, ctx.opts.searchPages + 1), ctx.signal)]);
-    if (missing) return ok({ empty: true, empty_reason: "ملف X غير متاح علناً — لا تغريدات قابلة للتحليل", manual_check: `https://x.com/${h}` }, [], { engine: "fxtwitter" });
+    if (missing) return ok({ unavailable: true, outcome: "unavailable", unavailable_reason: "ملف X غير متاح علناً — لا تغريدات قابلة للتحليل", manual_check: `https://x.com/${h}` }, [], { engine: "fxtwitter" });
     const items: { type: string; url: string; thumb?: string; tweet: string; at: string }[] = [];
     for (const s of ownStatuses(h, list)) {
       for (const m of s.media?.all ?? []) items.push({ type: m.type, url: m.url, thumb: m.thumbnail_url, tweet: s.url, at: s.created_at });
@@ -870,7 +870,13 @@ const xMedia: ModuleDef = {
         terminal: true,
         data: { kind: "media", mediaType: m.type, source: m.tweet, video: m.type !== "photo" ? m.url : undefined, at: m.at },
       }));
-    if (!items.length && !u) return fail("لا وسائط متاحة", { handle: h });
+    // لا ملف ولا قائمة منشورات = تعذّر وصول للخدمة، لا دليل أن الحساب بلا وسائط.
+    if (!items.length && !u) {
+      return ok({ handle: h, unavailable: true, outcome: "unavailable", unavailable_reason: "تعذّر الوصول إلى خدمات X العامة لاستخراج الوسائط؛ أُجّل بدلاً من عدّها بلا وسائط", manual_check: `https://x.com/${h}/media` }, [], { engine: "fxtwitter" });
+    }
+    if (!items.length) {
+      return ok({ handle: h, media_count_total: u?.media_count, extracted: 0, items: [], empty: true, empty_reason: "لا وسائط عامة متاحة في المنشورات المقروءة" }, [], { engine: "fxtwitter" });
+    }
     return ok({ handle: h, media_count_total: u?.media_count, extracted: items.length, items: items.slice(0, 100) }, cands, { engine: "fxtwitter" });
   },
 };
@@ -887,9 +893,11 @@ const xEngagement: ModuleDef = {
       return ok({ skipped: "حساب غير مؤكّد الارتباط" }, [], { engine: "fxtwitter" });
     }
     const h = ctx.entity.value;
-    const [{ missing }, list] = await Promise.all([fxUserEx(h, ctx.signal), fxStatuses(h, Math.min(3, ctx.opts.searchPages + 1), ctx.signal)]);
-    if (missing) return ok({ empty: true, empty_reason: "ملف X غير متاح علناً — لا تغريدات قابلة للتحليل", manual_check: `https://x.com/${h}` }, [], { engine: "fxtwitter" });
-    if (!list.length) return fail("لا تغريدات متاحة (حساب محمي/مقيّد أو بلا نشر)", { handle: h });
+    const [{ user: u, missing }, list] = await Promise.all([fxUserEx(h, ctx.signal), fxStatuses(h, Math.min(3, ctx.opts.searchPages + 1), ctx.signal)]);
+    if (missing) return ok({ unavailable: true, outcome: "unavailable", unavailable_reason: "ملف X غير متاح علناً — لا تغريدات قابلة للتحليل", manual_check: `https://x.com/${h}` }, [], { engine: "fxtwitter" });
+    // لا ملف ولا timeline يعني أن مرايا X لم تُجب؛ لا نخلطه مع حساب بلا تفاعل.
+    if (!u && !list.length) return ok({ handle: h, unavailable: true, outcome: "unavailable", unavailable_reason: "تعذّر الوصول إلى خدمات X العامة لتحليل التفاعل؛ أُجّل بدلاً من استنتاج عدم وجود تغريدات", manual_check: `https://x.com/${h}` }, [], { engine: "fxtwitter" });
+    if (!list.length) return ok({ handle: h, empty: true, empty_reason: "لا تغريدات عامة متاحة لتحليل التفاعل (حساب بلا نشر أو محمي)", manual_check: `https://x.com/${h}` }, [], { engine: "fxtwitter" });
     const own = ownStatuses(h, list);
     const counts = new Map<string, { n: number; kinds: Set<string> }>();
     const bump = (hd: string, kind: string) => {

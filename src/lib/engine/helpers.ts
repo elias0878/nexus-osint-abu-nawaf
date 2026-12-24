@@ -1,5 +1,5 @@
 import { decodeEntities } from "@/lib/format";
-import { classifyUrl, entityUrl } from "@/lib/detect";
+import { classifyUrl, entityUrl, isXPostUrl } from "@/lib/detect";
 import type { AnchorProfile, Candidate, Origin } from "./types";
 import {
   dHashDistance,
@@ -131,6 +131,20 @@ export function urlToCandidate(
   data: Record<string, unknown> = {},
 ): Candidate | null {
   if (!url || !/^https?:\/\//i.test(url)) return null;
+  // منشور X ليس ملف الحساب: نحتفظ به كرابط دليل مستقل ولا نُشغّل وحدات الملف على صاحبه تلقائياً.
+  if (isXPostUrl(url)) {
+    return {
+      type: "url",
+      value: url,
+      label: "منشور X",
+      relation,
+      confidence,
+      origin,
+      corroborated: origin === "self",
+      terminal: true,
+      data: { ...data, platform: "x", kind: "x_post", post_url: url },
+    };
+  }
   const c = classifyUrl(url);
   if (c) {
     return {
@@ -186,6 +200,49 @@ export function urlToCandidate(
     origin,
     corroborated: origin === "self",
     data: { ...data, url },
+  };
+}
+
+/**
+ * نتائج X المباشرة قد تحمل عنواناً عاماً مثل «X»، بينما يحمل المقتطف الاسم/المعرف.
+ * هذه ليست مصادقة على الهوية: هي فقط مرشّح ملف قابل للمراجعة مع الدليل الذي أعاده محرك البحث.
+ */
+export function directProfileSearchLead(input: {
+  url: string;
+  title?: string;
+  snippet?: string;
+  target: string;
+  targetType: string;
+  relevant: boolean;
+  engines?: string[];
+}): Candidate | null {
+  if (!input.relevant || input.targetType !== "name") return null;
+  const cls = classifyUrl(input.url);
+  if (!cls || cls.platform !== "x" || isXPostUrl(input.url)) return null;
+  const title = (input.title ?? "").replace(/\s+/g, " ").trim();
+  // عنوان X العام لا يحمل اسماً يمكن الوثوق به؛ لا نستخدم هذا المسار للعناوين الوصفية العادية.
+  if (!/^(?:x|twitter|x\s*[|/\-·]\s*twitter|twitter\s*[|/\-·]\s*x)$/i.test(title)) return null;
+  const target = normAr(input.target).toLowerCase().trim();
+  const snippet = normAr(input.snippet ?? "").toLowerCase();
+  if (target.length < 3 || !snippet.includes(target)) return null;
+  const quote = (input.snippet ?? "").replace(/\s+/g, " ").trim().slice(0, 220);
+  if (!quote) return null;
+  return {
+    type: cls.type,
+    value: cls.value,
+    label: `${cls.platform} — مرشّح من مقتطف البحث`,
+    relation: "ملف X مباشر يدعمه مقتطف بحث يحمل اسم الهدف — يحتاج تحققاً مستقلاً",
+    confidence: 54,
+    origin: "search",
+    corroborated: false,
+    data: {
+      platform: cls.platform,
+      url: cls.url,
+      via: (input.engines ?? []).join("+"),
+      review_required: true,
+      snippet_supported: true,
+      evidence: { quote, url: input.url, from: "مقتطف نتيجة بحث لملف X" },
+    },
   };
 }
 

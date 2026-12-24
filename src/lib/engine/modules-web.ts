@@ -3,13 +3,13 @@ import crypto from "node:crypto";
 import dns from "node:dns/promises";
 import { parsePhoneNumberFromString } from "libphonenumber-js/max";
 import exifr from "exifr";
-import { canonicalImageUrl, classifyUrl } from "@/lib/detect";
-import { dedupeCandidates, isoDate, isSharedPlatformHost, mineTextCandidates, profileUrlFor, stripTags, textCandidates, urlToCandidate, handleFitsName, isPublisherMail, isSiteBrand } from "./helpers";
+import { canonicalImageUrl, classifyUrl, isXPostUrl } from "@/lib/detect";
+import { dedupeCandidates, directProfileSearchLead, isoDate, isSharedPlatformHost, mineTextCandidates, profileUrlFor, stripTags, textCandidates, urlToCandidate, handleFitsName, isPublisherMail, isSiteBrand } from "./helpers";
 import { fxUser, enumerateUsername, ghHeaders } from "./modules-social";
 import { fail, ok, type Candidate, type ModuleCtx, type ModuleDef } from "./types";
 import { extractContent } from "./extract";
 import { mineItems, type TextItem } from "./text-miner";
-import { multiSearch, OPERATOR_ENGINES, QUOTE_RESPECTING, readSearchPage, termPattern, xRealtimeSearch, type EngineStat, type PageRead, type XRealtimeResult } from "./search-engines";
+import { countPageReads, multiSearch, OPERATOR_ENGINES, QUOTE_RESPECTING, readSearchPage, termPattern, xRealtimeSearch, type EngineStat, type PageRead, type XRealtimeResult } from "./search-engines";
 import {
   cleanProfileTitle,
   computeImageFingerprints,
@@ -220,15 +220,18 @@ const webSearch: ModuleDef = {
     const rtTerm = kind === "phone" ? value : kind === "handle" ? primaryTerm : qs[0].term;
     const rtPromise: Promise<XRealtimeResult | null> = type === "url" || type === "domain" || type === "email" ? Promise.resolve(null) : xRealtimeSearch(rtTerm, kind, ctx.signal).catch(() => null);
 
-    // 1) البحث: كل استعلام على كل المحركات المتاحة بالتوازي (Yahoo! Japan/Seznam/Naver/Brave/DDG/Bing + المفاتيح إن وُجدت)
+    // 1) نختبر الاستعلام الأساسي أولاً، ثم نتابع الدوركات فقط على المحركات التي أثبتت أنها ليست محجوبة.
+    // هذا يمنع دفعات متزامنة من نفس الطلب إلى DDG/Brave/Wayback-like sources بعد أن يعلن أحدها الحجب.
     const engineAgg = new Map<string, EngineStat & { queries: number }>();
     const raw: SearchHit[] = [];
-    // الاستعلام الأساسي على كل المحركات، والدوركات بالتوازي معه على ما يفهم site: وOR فقط (كانت متتابعة فلا يُنفَّذ أغلبها)
     let ran = 0;
-    await pool(qs.slice(0, nQueries).map((x, i) => ({ ...x, i })), 3, async ({ q, term: qTerm, i }) => {
-      if (ctx.signal.aborted || Date.now() - t0 > 30_000) return;
+    let deferredQueries = 0;
+    const plans = qs.slice(0, nQueries).map((x, i) => ({ ...x, i }));
+    const runQuery = async ({ q, term: qTerm, i }: (typeof plans)[number], only?: ReadonlySet<EngineStat["engine"]>) => {
+      if (ctx.signal.aborted || Date.now() - t0 > 30_000 || (only && !only.size)) return;
       ran++;
       const operators = kind === "phone" ? i > 1 : i > 0;
+      const restricted = operators ? new Set([...only ?? OPERATOR_ENGINES].filter((id) => OPERATOR_ENGINES.has(id))) : only;
       const { hits, stats } = await multiSearch(q, {
         pages: i === 0 && !weak ? ctx.opts.searchPages : 1,
         keys: ctx.keys,
@@ -237,7 +240,7 @@ const webSearch: ModuleDef = {
         term: value.replace(/^@/, ""),
         altTerms: qTerm.toLowerCase() !== primaryTerm ? [qTerm] : undefined,
         withMwmbl: i === 0 && kind !== "phone",
-        only: operators ? OPERATOR_ENGINES : undefined,
+        only: restricted,
       });
       raw.push(...hits);
       for (const s of stats) {
@@ -248,12 +251,23 @@ const webSearch: ModuleDef = {
           prev.ms = Math.max(prev.ms, s.ms);
           prev.queries++;
           if (s.off_topic) prev.off_topic = (prev.off_topic ?? 0) + s.off_topic;
-          if (s.status === "ok") prev.status = "ok";
-          else if (prev.status !== "ok" && s.status === "empty") prev.status = "empty";
+          if (s.status === "ok" || (prev.status !== "ok" && s.status === "empty")) prev.status = s.status;
           if (s.error && !prev.error) prev.error = s.error;
         }
       }
-    });
+    };
+    const primary = plans.shift();
+    if (primary) await runQuery(primary);
+    // المحرك الذي أعاد نتيجة فارغة يمكن أن يفيد بدورك آخر؛ المحجوب/المتعثر لا يُعاد استدعاؤه في هذه الوحدة.
+    const viable = new Set(engineAgg.values().filter((s) => s.status === "ok" || s.status === "empty").map((s) => s.engine));
+    if (plans.length && viable.size && !ctx.signal.aborted && Date.now() - t0 < 30_000) {
+      // إن لم يلتقط الاستعلام الأساسي شيئاً نجرّب دوركاً واحداً فقط كبديل منخفض الكلفة، لا كل خطة البحث.
+      const follow = plans.slice(0, engineAgg.size && [...engineAgg.values()].some((s) => s.status === "ok") ? plans.length : 1);
+      deferredQueries = plans.length - follow.length;
+      await pool(follow, 1, (plan) => runQuery(plan, viable));
+    } else {
+      deferredQueries = plans.length;
+    }
     const engineStats = [...engineAgg.values()];
     const used = engineStats.map((s) => s.engine);
 
@@ -292,17 +306,25 @@ const webSearch: ModuleDef = {
     const readBudget = weak ? 4 : Math.max(6, Math.min(16, ctx.opts.searchPages * 5));
     // الأولوية لما يُقرأ فعلاً: مواقع/منتديات/مقالات تذكر الهدف، ثم المنشورات، وآخراً ملفات المنصات (لها وحداتها، وغالباً جدار دخول)
     const WALLED = /(^|\.)(instagram|facebook|tiktok|snapchat|linkedin|x|twitter|threads)\.(com|net)$/i;
-    const readCost = (r: Row) => (WALLED.test(hostOf(r.url)) ? (classifyUrl(r.url)?.handle.toLowerCase() === primaryTerm ? 3 : 2) : classifyUrl(r.url) ? 1 : 0);
+    const readCost = (r: Row) => {
+      const cls = classifyUrl(r.url);
+      if (!WALLED.test(hostOf(r.url))) return cls ? 1 : 0;
+      // منشورات X والجدران الاجتماعية تُقرأ أخيراً: القارئ غالباً لا يرى إلا الغلاف، بينما المحتوى المفتوح دليل أرخص.
+      if (isXPostUrl(r.url)) return 4;
+      return cls?.handle.toLowerCase() === primaryTerm ? 3 : 2;
+    };
     const toRead: Row[] = [
       ...rows.filter((r) => r.relevant).sort((a, b) => readCost(a) - readCost(b) || b.found_by.length - a.found_by.length),
       ...rows.filter((r) => !r.relevant && r.found_by.some((e) => QUOTE_RESPECTING.has(e))).slice(0, 5),
     ].slice(0, readBudget);
-    let readCount = 0;
+    let pagesAttempted = 0;
+    const pageReads: PageRead[] = [];
     await pool(toRead, 6, async (r) => {
       if (ctx.signal.aborted || Date.now() - t0 > 70_000) return;
+      pagesAttempted++;
       try {
         r.page = await readSearchPage(r.url, kind === "phone" ? value : primaryTerm, kind, ctx.signal);
-        readCount++;
+        pageReads.push(r.page);
         // خفض: المقتطف بدا مطابقاً لكن الصفحة قُرئت فعلاً (محتوى نصي كافٍ) ولا يرد فيها الهدف ولا في رابطها → إيجابي كاذب
         // (لا يُطبَّق على صفحات الملفات الشخصية للمنصات التي تُرسم بجافاسكربت فلا يظهر نصها للقارئ)
         if (
@@ -348,6 +370,7 @@ const webSearch: ModuleDef = {
     for (const h of rows) {
       if (verify && !h.relevant) continue;
       const cls = classifyUrl(h.url);
+      const xPost = isXPostUrl(h.url);
       const pg = h.page;
       const read = Boolean(h.relevant && pg?.ok && pg.term_found);
       const title = pg?.title || h.title;
@@ -355,9 +378,35 @@ const webSearch: ModuleDef = {
       // «torvalds vs gaearon» صفحة مقارنة: ليست عن الهدف وحده ولا روابطها له
       const titled = normAr(title ?? "").toLowerCase().includes(normAr(primaryTerm).toLowerCase()) && !/\b(?:vs\.?|versus)\b|مقارنة بين/i.test(title ?? "");
       const aboutTarget = exact || titled;
-      if (cls) {
-        // البحث باسم: صاحب المنشور ليس الهدف لمجرد أن معلّقاً ذكر الاسم — يلزم أن يكون الاسم في عنوان الصفحة أو الحساب
-        if (!(isHandleSeed && !exact) && !(ctx.entity.type === "name" && !exact && !titled)) {
+      // عنوان X العام («X») لا يثبت شيئاً، لكن الرابط المباشر + مقتطف يحمل الاسم يصبحان دليلاً منخفض الثقة قابل للمراجعة.
+      const snippetProfileLead = directProfileSearchLead({
+        url: h.url,
+        title: h.title,
+        snippet: h.snippet,
+        target: primaryTerm,
+        targetType: type,
+        relevant: h.relevant,
+        engines: h.found_by,
+      });
+      if (snippetProfileLead) cands.push(snippetProfileLead);
+      if (xPost) {
+        // لا نُرقّي /status/ إلى الملف الشخصي. المنشور دليل مستقل فقط، حتى لو احتوى المسار على معرّف.
+        if (h.relevant) {
+          cands.push({
+            type: "url",
+            value: h.url,
+            label: "منشور X من نتائج البحث",
+            relation: "منشور X يذكر الهدف في نتيجة البحث",
+            confidence: read ? 62 : 54,
+            origin: "search",
+            terminal: true,
+            data: { kind: "x_post", platform: "x", url: h.url, via: h.found_by.join("+"), evidence: { quote: (read ? pg?.mentions[0] : h.snippet || title || h.url)?.slice(0, 220), url: h.url, from: read ? "منشور X قُرئ من البحث" : "مقتطف نتيجة بحث" } },
+          });
+        }
+      } else if (cls) {
+        // البحث باسم: صاحب المنشور ليس الهدف لمجرد أن معلّقاً ذكر الاسم — يلزم أن يكون الاسم في عنوان الصفحة أو الحساب.
+        // الاستثناء الوحيد هو snippetProfileLead أعلاه، وهو مرشّح مراجعة لا إثبات هوية.
+        if (!snippetProfileLead && !(isHandleSeed && !exact) && !(ctx.entity.type === "name" && !exact && !titled)) {
           // عنوان نتيجة الملف الشخصي يحمل الاسم، ومقتطفها يحمل السيرة/العدّادات — كانا يضيعان
           const nm = exact ? (nameFromTitle(h.title ?? "", cls.handle) ?? nameFromTitle(pg?.title ?? "", cls.handle)) : undefined;
           cands.push({
@@ -445,11 +494,13 @@ const webSearch: ModuleDef = {
         if (r.relevant) byEngine[e].relevant++;
       }
     }
-    const pagesWithTerm = relevantRows.filter((r) => r.page?.term_found);
+    const pageReadCounts = countPageReads(pageReads);
+    const pageCounts = { attempted: pagesAttempted, read: pageReadCounts.read, verified: pageReadCounts.verified };
+    const pagesWithTerm = relevantRows.filter((r) => r.page?.ok && r.page.term_found);
     const insights: string[] = [];
     const okEngines = engineStats.filter((s) => s.status === "ok").map((s) => s.label);
     insights.push(`نُفّذ ${ran} استعلام دورك على ${engineStats.length} محرك (أجاب منها ${okEngines.length}: ${okEngines.join("، ") || "—"}) → ${hits.length} نتيجة فريدة.`);
-    insights.push(`قُرئت ${readCount} صفحة نتيجة فعلياً؛ ذُكر الهدف حرفياً في ${pagesWithTerm.length} صفحة${rows.filter((r) => r.verified_by === "page").length ? ` (منها ${rows.filter((r) => r.verified_by === "page").length} أُكّدت بقراءة الصفحة رغم غيابه عن مقتطف المحرك)` : ""}.`);
+    insights.push(`محاولات القراءة: ${pageCounts.attempted}؛ محتوى قُرئ فعلياً: ${pageCounts.read}؛ صفحات تحقّق فيها ذكر الهدف داخل المحتوى: ${pageCounts.verified}${rows.filter((r) => r.verified_by === "page").length ? ` (منها ${rows.filter((r) => r.verified_by === "page").length} أُكّدت بقراءة الصفحة رغم غيابه عن مقتطف المحرك)` : ""}.`);
     for (const r of pagesWithTerm.slice(0, 6)) {
       const p = r.page!;
       insights.push(`${p.site ?? hostOf(r.url)}${p.published ? ` (${p.published.slice(0, 10)})` : ""}: «${(p.mentions[0] ?? p.title ?? "").slice(0, 160)}»`);
@@ -528,8 +579,13 @@ const webSearch: ModuleDef = {
       engine_stats: engineStats,
       total: hits.length,
       relevant: relevantRows.length,
-      pages_read: readCount,
+      // ثلاثة عدادات منفصلة: لا تُعرَض محاولة HTTP فاشلة أو غلاف منصة كأنها «صفحة مقروءة».
+      pages_attempted: pageCounts.attempted,
+      pages_read: pageCounts.read,
+      pages_verified: pageCounts.verified,
+      // توافق مع النتائج القديمة/التقارير: الصفحات ذات الصلة التي تحقّق فيها الذكر.
       pages_with_term: pagesWithTerm.length,
+      deferred_queries: deferredQueries,
       by_engine: byEngine,
       discarded_irrelevant: hits.length - relevantRows.length,
       discard_reasons: rejectReasons,
@@ -548,7 +604,7 @@ const webSearch: ModuleDef = {
     };
     if (!relevantRows.length && !rtPosts.length) {
       return ok(
-        { ...base, results: resultsOut, empty: true, empty_reason: `لا نتيجة تذكر «${qs[0].term}» حرفياً — فُحصت ${hits.length} نتيجة وقُرئت ${readCount} صفحة للتحقق` },
+        { ...base, results: resultsOut, empty: true, empty_reason: `لا نتيجة تذكر «${qs[0].term}» حرفياً — فُحصت ${hits.length} نتيجة؛ محاولات القراءة ${pageCounts.attempted}، والمحتوى المقروء ${pageCounts.read}` },
         [],
         { engine: used.join("+") },
       );
@@ -1014,28 +1070,27 @@ export async function archiveHttp(url: string, o: HttpOpts & { retries?: number 
   return o.signal ? Promise.race([shared, new Promise<never>((_, rej) => o.signal!.addEventListener("abort", () => rej(new Error("انتهت مهلة انتظار أرشيف Wayback (timeout)")), { once: true }))]) : shared;
 }
 
-/** قاطع دائرة للأرشيف: 5 ردود رفض (429/503) متتالية توقف الطلبات 60ث بدل استنزاف زمن التحقيق في إعادة المحاولة */
+/** قاطع دائرة للأرشيف: ردّا 429/503 يكفيان لتأجيل المصدر 3 دقائق بدلاً من حرق كل مهلة التحقيق. */
 const arcBrk = { fails: 0, until: 0 };
 async function archiveRaw(url: string, o: HttpOpts & { retries?: number }): Promise<HttpRes> {
   return archiveSlots(async () => {
-    for (let i = 0; i < (o.retries ?? 3); i++) {
+    for (let i = 0; i < (o.retries ?? 1); i++) {
       if (Date.now() < arcBrk.until) throw new Error("أرشيف Wayback مشغول مؤقتاً (قاطع الدائرة)");
       try {
         const r = await http(url, { ...o, trusted: true });
         if (r.status === 429 || r.status === 503) {
-          if (++arcBrk.fails >= 5) {
-            arcBrk.until = Date.now() + 60_000;
-            arcBrk.fails = 3; // بعد الهدنة يكفي رفضان جديدان لإعادة الفتح
-            continue;
+          if (++arcBrk.fails >= 2) {
+            arcBrk.until = Date.now() + 3 * 60_000;
+            arcBrk.fails = 1;
           }
-          await sleep(1800 * (i + 1));
-          continue;
+          // نعيد الرد فوراً حتى يفعّل مسار fallback/التأجيل في الوحدة، لا تراجع طويل داخل كل طلب.
+          return r;
         }
         arcBrk.fails = 0;
         return r;
       } catch (e) {
         if (o.signal?.aborted) throw e;
-        await sleep(1200 * (i + 1));
+        if (i + 1 < (o.retries ?? 1)) await sleep(800 * (i + 1));
       }
     }
     throw new Error("أرشيف Wayback مشغول مؤقتاً");
@@ -1061,7 +1116,7 @@ export async function cdx(
     timeout: opts.timeout ?? 25000,
     signal: opts.signal,
     maxBytes: opts.page != null ? 8_000_000 : 4_000_000,
-    retries: opts.retries ?? (opts.page != null ? 2 : undefined),
+    retries: opts.retries ?? 1,
   });
   if (!r.ok) {
     // 5xx في وضع الصفحات (فهرس zipnum مضغوط) → محاولة بديلة بالحد العادي بعد مهلة قصيرة
@@ -1217,7 +1272,7 @@ const wayback: ModuleDef = {
     ]);
 
     if (!snaps.length && !ccRows.length && !urlscanRows.length && errors.length === targets.length) {
-      return fail(errors[0], { targets, errors });
+      return ok({ targets, errors, unavailable: true, outcome: "unavailable", unavailable_reason: "مصادر الأرشيف البعيدة غير متاحة مؤقتاً؛ أُجّلت بدلاً من إعادة المحاولات" }, [], { engine: "wayback+commoncrawl+urlscan" });
     }
 
     const cands: Candidate[] = snaps.slice(0, 6).map((s) => ({
@@ -1305,8 +1360,8 @@ const xArchive: ModuleDef = {
     const live = ctx.entity.type === "x_account" ? await fxUser(h, ctx.signal).catch(() => null) : null;
     if (!rows.length) {
       return errors.length === 2
-        ? fail(errors[0], { handle: h })
-        : ok({ handle: h, snapshots: 0, live: !!live, verdict: live ? "حساب حي بلا لقطات أرشيفية" : "لا لقطات ولا حساب حي" }, [], { engine: "wayback-cdx" });
+        ? ok({ handle: h, unavailable: true, outcome: "unavailable", unavailable_reason: "أرشيف Wayback غير متاح مؤقتاً؛ أُجّل فحص ملف X بدلاً من إعادة الطلبات", errors }, [], { engine: "wayback-cdx" })
+        : ok({ handle: h, snapshots: 0, live: !!live, empty: true, empty_reason: live ? "الحساب حي بلا لقطات أرشيفية" : "لا لقطات أرشيفية ولا حساب حي قابل للتحقق" }, [], { engine: "wayback-cdx" });
     }
     const first = rows[0];
     const last = rows[rows.length - 1];
@@ -1379,8 +1434,10 @@ const xDeleted: ModuleDef = {
     const h = ctx.entity.value.replace(/^@/, "");
     const budget = Math.min(70_000, (ctx.opts.moduleTimeoutSec - 10) * 1000);
     const hv = await harvestArchivedTweets(h, ctx, budget - 15_000);
-    if (!hv.cdx_total && hv.errors.some((e) => e.startsWith("CDX") && /مشغول|HTTP 5|timeout|مهلة/i.test(e)) && !Object.values(hv.by_host).some((v) => v > 0)) return fail(`أرشيف Wayback مشغول مؤقتاً (CDX) — ${hv.errors.join(" · ")}`);
-    if (!hv.cdx_total) return ok({ handle: h, archived_tweets: 0, errors: hv.errors, note: "لا تغريدات مؤرشفة لهذا المعرّف" }, [], { engine: "wayback-json" });
+    if (!hv.cdx_total && hv.errors.some((e) => e.startsWith("CDX") && /مشغول|HTTP 5|timeout|مهلة/i.test(e)) && !Object.values(hv.by_host).some((v) => v > 0)) {
+      return ok({ handle: h, unavailable: true, outcome: "unavailable", unavailable_reason: "أرشيف Wayback مشغول مؤقتاً؛ أُجّل استرجاع التغريدات", errors: hv.errors }, [], { engine: "wayback-json" });
+    }
+    if (!hv.cdx_total) return ok({ handle: h, archived_tweets: 0, errors: hv.errors, empty: true, empty_reason: "لا تغريدات مؤرشفة لهذا المعرّف" }, [], { engine: "wayback-json" });
     const own = hv.tweets.filter((t) => !t.author || t.author.toLowerCase() === h.toLowerCase()).slice(0, ctx.opts.deepArchive ? 80 : 50);
     const st = await pool(own, 5, (t) => tweetLiveStatus(t.id, ctx.signal));
     own.forEach((t, i) => {
@@ -1450,14 +1507,19 @@ const archiveHarvest: ModuleDef = {
     const deadline = Date.now() + Math.max(20_000, Math.min(100_000, (ctx.opts.moduleTimeoutSec - 15) * 1000));
     const targets = archiveTargets(ctx.entity.type, ctx.entity.value).slice(0, 2);
     const rows: CdxRow[] = [];
+    const errors: string[] = [];
     await pool(targets, 2, async (t) => {
       try {
         rows.push(...(await cdx(t.url, { limit: 200, collapse: "digest", filter: ["statuscode:200", "mimetype:text/html"], signal: ctx.signal })));
-      } catch {
-        /* ignore */
+      } catch (e) {
+        errors.push(`${t.url}: ${e instanceof Error ? e.message : "فشل"}`);
       }
     });
-    if (!rows.length) return ok({ snapshots: 0, note: "لا لقطات مؤرشفة" }, [], { engine: "wayback" });
+    if (!rows.length) {
+      return errors.length === targets.length
+        ? ok({ snapshots: 0, errors, unavailable: true, outcome: "unavailable", unavailable_reason: "أرشيف Wayback غير متاح مؤقتاً؛ أُجّل استخراج المحتوى" }, [], { engine: "wayback" })
+        : ok({ snapshots: 0, empty: true, empty_reason: "لا لقطات مؤرشفة" }, [], { engine: "wayback" });
+    }
     rows.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
     // عيّنة موزّعة على كامل الخط الزمني (الأقدم + الأحدث + نقاط وسيطة)
     const n = ctx.opts.deepArchive ? 8 : 4;

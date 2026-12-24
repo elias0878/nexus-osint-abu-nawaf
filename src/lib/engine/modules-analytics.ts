@@ -389,7 +389,7 @@ const externalTools: ModuleDef = {
   description:
     "يكشف آلياً أدوات الكتالوج المثبّتة محلياً (pip/go/apt) ويشغّلها على الكيان بحسب نوعه بمخرجات JSON، ويحوّل نتائجها إلى مرشّحات مع احترام مستوى التركيز. الأدوات غير المثبّتة تُعرض بصدق مع أمر التثبيت.",
   async run(ctx) {
-    if (!ctx.opts.useLocalEngines) return ok({ skipped: "المحركات المحلية معطّلة في إعدادات التحقيق" });
+    if (!ctx.opts.useLocalEngines) return ok({ skipped: "المحركات المحلية معطّلة في إعدادات التحقيق", unavailable: true, outcome: "unavailable" });
     const t = ctx.entity.type;
     const v = ctx.entity.value.replace(/^@/, "");
     const applicable0 = EXTERNAL_TOOLS.filter((x) => x.accepts.includes(t));
@@ -402,7 +402,7 @@ const externalTools: ModuleDef = {
     const applicable = applicable0;
     const installed = applicable.filter((x) => bins[x.bin]);
     if (!installed.length) {
-      return ok({ skipped: `لا أدوات مثبّتة لنوع ${t}`, missing: applicable.map((x) => ({ tool: x.name, install: x.install })) });
+      return ok({ skipped: `لا أدوات مثبّتة لنوع ${t}`, unavailable: true, outcome: "unavailable", missing: applicable.map((x) => ({ tool: x.name, install: x.install })) });
     }
     const focus = ctx.opts.scope.focus;
     // P-24: ENOSPC كان يقتل الوحدة نهائياً (mkdtemp فشل لامتلاء /tmp على serverless) —

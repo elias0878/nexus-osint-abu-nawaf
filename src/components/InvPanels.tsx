@@ -65,7 +65,7 @@ export function KpiPanel({ k }: { k?: Kpis }) {
     <Card title={<>🎖 مؤشرات القيادة (KPIs) <Help text="ملخص للقيادة: الزمن الكلي، نسبة نجاح الوحدات، أعلى 3 مصادر، والجودة." /></>}>
       <div className="grid grid-cols-2 gap-2 md:grid-cols-5">
         <Kpi label="الزمن الكلي" v={fmtDuration(k.totalMs)} />
-        <Kpi label="نجاح الوحدات" v={`${k.moduleSuccessRate}%`} c={k.moduleSuccessRate >= 80 ? "text-emerald-300" : k.moduleSuccessRate >= 50 ? "text-amber-300" : "text-rose-300"} />
+        <Kpi label="تشغيلات منتجة" v={`${k.moduleSuccessRate}%`} c={k.moduleSuccessRate >= 80 ? "text-emerald-300" : k.moduleSuccessRate >= 50 ? "text-amber-300" : "text-rose-300"} />
         <Kpi label="الجودة" v={k.quality.label} c={qc} sub={`ع${k.quality.high} · م${k.quality.medium} · ض${k.quality.low}`} />
         <Kpi label="نسبة المؤكّد" v={`${k.confirmedRatio}%`} />
         <Kpi label="الأخطاء" v={`${k.errorsByKind.transient + k.errorsByKind.final + k.errorsByKind.policy}`} sub={`مؤقت ${k.errorsByKind.transient} · نهائي ${k.errorsByKind.final} · سياسة ${k.errorsByKind.policy}`} />
@@ -89,6 +89,25 @@ function Kpi({ label, v, c = "text-slate-100", sub }: { label: string; v: string
 }
 
 /* ----------------------------- P-11 + P-06 ----------------------------- */
+
+const HEALTH_STATUS_STYLE: Record<string, string> = {
+  productive: "text-emerald-300 ring-emerald-600/30",
+  empty: "text-slate-300 ring-slate-600/30",
+  blocked: "text-violet-300 ring-violet-600/30",
+  unavailable: "text-amber-300 ring-amber-600/30",
+  failed: "text-rose-300 ring-rose-600/30",
+  degraded: "text-amber-300 ring-amber-600/30",
+  idle: "text-slate-500 ring-slate-700/30",
+};
+const HEALTH_STATUS_LABEL: Record<string, string> = {
+  productive: "منتجة",
+  empty: "فارغة",
+  blocked: "محجوبة",
+  unavailable: "غير متاحة",
+  failed: "فاشلة",
+  degraded: "متراجعة",
+  idle: "خاملة",
+};
 
 export function HealthPanel({
   modules,
@@ -118,7 +137,7 @@ export function HealthPanel({
           {slowest.map((m) => (
             <span key={m.module} className="mono rounded bg-slate-800 px-1.5 text-amber-300">{m.module} {fmtDuration(m.avgMs)}</span>
           ))}
-          <span className="mr-auto text-slate-500">نشطة: {modules.filter((m) => m.status !== "idle").length} · معطّلة/فاشلة: {modules.filter((m) => m.status === "failing").length}</span>
+          <span className="mr-auto text-slate-500">نشطة: {modules.filter((m) => m.status !== "idle").length} · تحتاج انتباهاً: {modules.filter((m) => ["blocked", "unavailable", "failed", "degraded"].includes(m.status)).length}</span>
         </div>
         <div className="scroll-thin overflow-x-auto">
           <table className="w-full min-w-[720px] text-[11px]">
@@ -127,7 +146,7 @@ export function HealthPanel({
                 <th className="p-1 text-right">الوحدة</th>
                 <th className="p-1">الحالة</th>
                 <th className="p-1">تشغيل</th>
-                <th className="p-1">نجاح</th>
+                <th className="p-1" title="منتج / فارغ / محجوب / غير متاح / فاشل">مخرجات م/ف/ح/غ/ف</th>
                 <th className="p-1">أخطاء (م/ن/س)</th>
                 <th className="p-1">إعادات</th>
                 <th className="p-1">متوسط</th>
@@ -143,12 +162,14 @@ export function HealthPanel({
                   <tr key={m.module} className="border-t border-slate-900">
                     <td className="mono p-1 text-slate-200">{m.module}</td>
                     <td className="p-1 text-center">
-                      <span className={`rounded px-1.5 text-[10px] ring-1 ${m.status === "healthy" ? "text-emerald-300 ring-emerald-600/30" : m.status === "degraded" ? "text-amber-300 ring-amber-600/30" : "text-rose-300 ring-rose-600/30"}`}>
-                        {m.status === "healthy" ? "سليمة" : m.status === "degraded" ? "متدهورة" : m.status === "failing" ? "فاشلة" : "خاملة"}
+                      <span className={`rounded px-1.5 text-[10px] ring-1 ${HEALTH_STATUS_STYLE[m.status] ?? HEALTH_STATUS_STYLE.idle}`}>
+                        {HEALTH_STATUS_LABEL[m.status] ?? m.status}
                       </span>
                     </td>
                     <td className="mono p-1 text-center">{m.runs}</td>
-                    <td className="mono p-1 text-center">{m.successRate}%</td>
+                    <td className="mono p-1 text-center" title={`منتجة ${m.productive} (${m.successRate}%) · فارغة ${m.empty} · محجوبة ${m.blocked} · غير متاحة ${m.unavailable} · فاشلة ${m.failed}`}>
+                      <span className="text-emerald-300">{m.productive}</span>/<span className="text-slate-300">{m.empty}</span>/<span className="text-violet-300">{m.blocked}</span>/<span className="text-amber-300">{m.unavailable}</span>/<span className="text-rose-300">{m.failed}</span>
+                    </td>
                     <td className="mono p-1 text-center">
                       {m.errors ? (
                         <>

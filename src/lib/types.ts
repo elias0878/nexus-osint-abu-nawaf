@@ -260,6 +260,8 @@ export interface ResultSummaryDTO {
   error?: string | null;
   /** P-06 */
   errorKind?: string | null;
+  /** الإنتاجية الفعلية: productive | empty | blocked | unavailable | failed */
+  outcome?: "productive" | "empty" | "blocked" | "unavailable" | "failed" | null;
   retries?: number;
 }
 

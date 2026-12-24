@@ -47,7 +47,7 @@ async function cdxPaged(target: string, signal: AbortSignal, maxPages = 2, perPa
     });
     if (matchType) p.set("matchType", matchType);
     p.append("filter", "statuscode:200");
-    const r = await archiveHttp(`https://web.archive.org/cdx/search/cdx?${p}`, { timeout: 25000, signal, maxBytes: 4_000_000, retries: 2 }).catch(() => null);
+    const r = await archiveHttp(`https://web.archive.org/cdx/search/cdx?${p}`, { timeout: 25000, signal, maxBytes: 4_000_000, retries: 1 }).catch(() => null);
     if (!r?.ok || !r.text || r.text.includes("Temporarily Offline")) break;
     let arr: string[][] = [];
     try {

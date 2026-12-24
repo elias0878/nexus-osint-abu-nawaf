@@ -23,8 +23,8 @@ interface Metrics {
   leadership: { finished: number; avg_total_ms: number; max_total_ms: number; top_sources: { module: string; entities: number }[]; quality: { high: number; medium: number; low: number; label: string } };
 }
 
-const HS: Record<string, string> = { healthy: "text-emerald-300", degraded: "text-amber-300", failing: "text-rose-300", idle: "text-slate-500" };
-const HL: Record<string, string> = { healthy: "سليمة", degraded: "متراجعة", failing: "معطّلة", idle: "خاملة" };
+const HS: Record<string, string> = { productive: "text-emerald-300", empty: "text-slate-300", blocked: "text-violet-300", unavailable: "text-amber-300", failed: "text-rose-300", degraded: "text-amber-300", idle: "text-slate-500" };
+const HL: Record<string, string> = { productive: "منتجة", empty: "فارغة", blocked: "محجوبة", unavailable: "غير متاحة", failed: "فاشلة", degraded: "متراجعة", idle: "خاملة" };
 
 function Big({ label, value, tone = "text-slate-100", hint }: { label: string; value: React.ReactNode; tone?: string; hint?: string }) {
   return (
@@ -78,7 +78,7 @@ export default function Dashboard() {
           <Card title="🎖 ملخص القيادة (KPIs)" hint="زمن كلي · نسبة نجاح الوحدات · أعلى 3 مصادر · الجودة">
             <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
               <Big label="متوسط الزمن الكلي للتحقيق" value={m.leadership.avg_total_ms ? fmtDuration(m.leadership.avg_total_ms) : "—"} hint={`الأطول ${fmtDuration(m.leadership.max_total_ms)} · ${m.leadership.finished} تحقيقاً مكتملاً`} />
-              <Big label="نسبة نجاح الوحدات (24س)" value={`${m.kpis.module_success_rate_24h}%`} tone={m.kpis.module_success_rate_24h >= 80 ? "text-emerald-300" : m.kpis.module_success_rate_24h >= 50 ? "text-amber-300" : "text-rose-300"} hint={`${m.kpis.runs_24h} تشغيل`} />
+              <Big label="تشغيلات منتجة (24س)" value={`${m.kpis.module_success_rate_24h}%`} tone={m.kpis.module_success_rate_24h >= 80 ? "text-emerald-300" : m.kpis.module_success_rate_24h >= 50 ? "text-amber-300" : "text-rose-300"} hint={`${m.kpis.runs_24h} تشغيل — لا تُحتسب الفارغة/المحجوبة/غير المتاحة منتجة`} />
               <Big label="الجودة العامة" value={q?.label ?? "—"} tone={q?.label === "عالية" ? "text-emerald-300" : q?.label === "متوسطة" ? "text-amber-300" : "text-rose-300"} />
               <Big label="كيانات مؤكّدة / إجمالي" value={`${fmtNum(m.totals?.confirmed)} / ${fmtNum(m.totals?.entities)}`} />
               <Big label="طلبات موافقة معلّقة" value={m.approvals_pending} tone={m.approvals_overdue ? "text-rose-300" : m.approvals_pending ? "text-amber-300" : "text-slate-100"} hint={m.approvals_overdue ? `${m.approvals_overdue} تجاوزت SLA الساعة` : ""} />
@@ -173,7 +173,7 @@ export default function Dashboard() {
                   <div className="mono text-lg font-bold text-sky-300">{m.kpis.retries_24h}</div>إعادات
                 </div>
               </div>
-              {m.failing.length > 0 && <div className="mt-2 text-[11px] text-rose-300">⛔ معطّلة: {m.failing.map((f) => f.module).join("، ")}</div>}
+              {m.failing.length > 0 && <div className="mt-2 text-[11px] text-amber-300">⛔ محجوبة/غير متاحة/فاشلة: {m.failing.map((f) => f.module).join("، ")}</div>}
             </Card>
           </div>
 
@@ -199,7 +199,7 @@ export default function Dashboard() {
                   ["runs", "التشغيلات"],
                   ["avgMs", "الزمن"],
                   ["errors", "الأخطاء"],
-                  ["successRate", "الأقل نجاحاً"],
+                  ["successRate", "الأقل إنتاجاً"],
                 ] as const
               ).map(([k, l]) => (
                 <button key={k} onClick={() => setSort(k)} className={`rounded px-2 ${sort === k ? "bg-cyan-500/20 text-cyan-300" : "text-slate-400"}`}>
@@ -217,7 +217,7 @@ export default function Dashboard() {
                     <th className="p-1.5">الوحدة</th>
                     <th className="p-1.5">الحالة</th>
                     <th className="p-1.5">تشغيل</th>
-                    <th className="p-1.5">نجاح</th>
+                    <th className="p-1.5" title="منتج / فارغ / محجوب / غير متاح / فاشل">مخرجات م/ف/ح/غ/ف</th>
                     <th className="p-1.5">مؤقت/نهائي/سياسة</th>
                     <th className="p-1.5">إعادات</th>
                     <th className="p-1.5">متوسط</th>
@@ -231,7 +231,9 @@ export default function Dashboard() {
                       <td className="mono p-1.5 text-cyan-300">{h.module}</td>
                       <td className={`p-1.5 ${HS[h.status]}`}>{HL[h.status]}</td>
                       <td className="mono p-1.5">{h.runs}</td>
-                      <td className="mono p-1.5">{h.successRate}%</td>
+                      <td className="mono p-1.5" title={`منتجة ${h.productive} (${h.successRate}%) · فارغة ${h.empty} · محجوبة ${h.blocked} · غير متاحة ${h.unavailable} · فاشلة ${h.failed}`}>
+                        <span className="text-emerald-300">{h.productive}</span>/<span className="text-slate-300">{h.empty}</span>/<span className="text-violet-300">{h.blocked}</span>/<span className="text-amber-300">{h.unavailable}</span>/<span className="text-rose-300">{h.failed}</span>
+                      </td>
                       <td className="mono p-1.5">
                         <span className="text-amber-300">{h.transient}</span>/<span className="text-rose-300">{h.final}</span>/<span className="text-violet-300">{h.policy}</span>
                       </td>

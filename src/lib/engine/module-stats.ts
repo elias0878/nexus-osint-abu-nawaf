@@ -5,6 +5,7 @@
 import { sql } from "drizzle-orm";
 import { db } from "@/db";
 import { apiStatus, settings } from "@/db/schema";
+import type { ModuleOutcome } from "./types";
 
 const BLOCK_TTL_MS = 10 * 60_000;
 
@@ -93,6 +94,10 @@ async function ensureModuleStatsTable(): Promise<void> {
         ok integer NOT NULL DEFAULT 0,
         err integer NOT NULL DEFAULT 0,
         empty integer NOT NULL DEFAULT 0,
+        productive integer NOT NULL DEFAULT 0,
+        blocked integer NOT NULL DEFAULT 0,
+        unavailable integer NOT NULL DEFAULT 0,
+        failed integer NOT NULL DEFAULT 0,
         total_ms bigint NOT NULL DEFAULT 0,
         max_ms integer NOT NULL DEFAULT 0,
         total_cands integer NOT NULL DEFAULT 0,
@@ -100,6 +105,14 @@ async function ensureModuleStatsTable(): Promise<void> {
         last_run_at timestamptz,
         updated_at timestamptz NOT NULL DEFAULT now()
       )
+    `);
+    // ترقيات غير متلفة للمنشآت القائمة؛ schema.sql يغطي القواعد الجديدة، وهذا يغطي الإنتاج الحالي.
+    await db.execute(sql`
+      ALTER TABLE module_stats
+        ADD COLUMN IF NOT EXISTS productive integer NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS blocked integer NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS unavailable integer NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS failed integer NOT NULL DEFAULT 0
     `);
     statsTableEnsured = true;
   } catch {
@@ -111,6 +124,7 @@ export interface ModuleStatIn {
   ok: boolean;
   err: boolean;
   empty: boolean;
+  outcome: ModuleOutcome;
   ms: number;
   cands: number;
 }
@@ -123,14 +137,22 @@ export async function recordModuleStat(mod: string, r: ModuleStatIn): Promise<vo
     const ok = r.ok ? 1 : 0;
     const err = r.err ? 1 : 0;
     const empty = r.empty ? 1 : 0;
+    const productive = r.outcome === "productive" ? 1 : 0;
+    const blocked = r.outcome === "blocked" ? 1 : 0;
+    const unavailable = r.outcome === "unavailable" ? 1 : 0;
+    const failed = r.outcome === "failed" ? 1 : 0;
     await db.execute(sql`
-      INSERT INTO module_stats (module, runs, ok, err, empty, total_ms, max_ms, total_cands, recent_ms, last_run_at, updated_at)
-      VALUES (${mod}, 1, ${ok}, ${err}, ${empty}, ${Math.round(r.ms)}, ${Math.round(r.ms)}, ${r.cands}, ${recent}::jsonb, now(), now())
+      INSERT INTO module_stats (module, runs, ok, err, empty, productive, blocked, unavailable, failed, total_ms, max_ms, total_cands, recent_ms, last_run_at, updated_at)
+      VALUES (${mod}, 1, ${ok}, ${err}, ${empty}, ${productive}, ${blocked}, ${unavailable}, ${failed}, ${Math.round(r.ms)}, ${Math.round(r.ms)}, ${r.cands}, ${recent}::jsonb, now(), now())
       ON CONFLICT (module) DO UPDATE SET
         runs = module_stats.runs + 1,
         ok = module_stats.ok + ${ok},
         err = module_stats.err + ${err},
         empty = module_stats.empty + ${empty},
+        productive = module_stats.productive + ${productive},
+        blocked = module_stats.blocked + ${blocked},
+        unavailable = module_stats.unavailable + ${unavailable},
+        failed = module_stats.failed + ${failed},
         total_ms = module_stats.total_ms + ${Math.round(r.ms)},
         max_ms = GREATEST(module_stats.max_ms, ${Math.round(r.ms)}),
         total_cands = module_stats.total_cands + ${r.cands},

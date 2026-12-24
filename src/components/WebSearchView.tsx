@@ -261,8 +261,13 @@ export default function WebSearchView({ d, term, compact }: { d: Obj; term: stri
       <div className="flex flex-wrap gap-2 text-[11px] text-slate-400">
         <span>🔎 {String(d.total ?? rows.length)} نتيجة فريدة</span>
         <span>· ✓ ذات صلة {String(d.relevant ?? relevant.length)}</span>
-        {d.pages_read != null && <span>· 📖 صفحات مقروءة {String(d.pages_read)}</span>}
-        {d.pages_with_term != null && <span>· 🎯 صفحات تذكر الهدف {String(d.pages_with_term)}</span>}
+        {d.pages_attempted != null && <span title="كل محاولة فتح صفحة نتيجة، بما فيها المحجوبة أو الفاشلة">· ⏱ محاولات القراءة {String(d.pages_attempted)}</span>}
+        {d.pages_read != null && <span title="فقط الصفحات التي عاد منها محتوى صالح للقراءة">· 📖 محتوى مقروء {String(d.pages_read)}</span>}
+        {d.pages_verified != null ? (
+          <span title="صفحات مقروءة ظهر فيها الهدف داخل المحتوى لا في مقتطف المحرك فقط">· 🎯 تحقّق داخل المحتوى {String(d.pages_verified)}</span>
+        ) : d.pages_with_term != null ? (
+          <span>· 🎯 صفحات تذكر الهدف {String(d.pages_with_term)}</span>
+        ) : null}
       </div>
 
       {stats.length > 0 && (

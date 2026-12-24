@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { and, eq, gte, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { approvals, entities, investigations, results } from "@/db/schema";
-import { computeModuleHealth } from "@/lib/metrics";
+import { computeModuleHealth, resultOutcome } from "@/lib/metrics";
 
 export const dynamic = "force-dynamic";
 
@@ -21,7 +21,17 @@ export async function GET(req: Request) {
       .where(eq(entities.status, "running"))
       .limit(50),
     db
-      .select({ module: results.module, ok: results.ok, durationMs: results.durationMs, createdAt: results.createdAt, errorKind: results.errorKind, retries: results.retries, entityId: results.entityId, error: results.error })
+      .select({
+        module: results.module,
+        ok: results.ok,
+        durationMs: results.durationMs,
+        createdAt: results.createdAt,
+        errorKind: results.errorKind,
+        retries: results.retries,
+        entityId: results.entityId,
+        error: results.error,
+        outcome: sql<string | null>`coalesce(${results.data}->>'outcome', case when ${results.ok} = 0 then case when ${results.errorKind} = 'policy' then 'blocked' else 'failed' end when coalesce(${results.data}->>'unavailable', 'false') = 'true' or (${results.data}->>'skipped') is not null then 'unavailable' when coalesce(${results.data}->>'empty', 'false') = 'true' then 'empty' else 'productive' end)`,
+      })
       .from(results)
       .where(gte(results.createdAt, since)),
     db.select({ c: sql<number>`count(*)::int` }).from(approvals).where(eq(approvals.status, "pending")),
@@ -60,7 +70,7 @@ export async function GET(req: Request) {
   const quality = sources.reduce((q, r) => ({ high: q.high + r.high, medium: q.medium + r.medium, low: q.low + r.low }), { high: 0, medium: 0, low: 0 });
   const qTotal = quality.high + quality.medium + quality.low;
   const health = computeModuleHealth(res);
-  const okRuns = res.filter((r) => r.ok).length;
+  const productiveRuns = res.filter((r) => resultOutcome(r) === "productive").length;
   const out = {
     generated_at: new Date().toISOString(),
     investigations: Object.fromEntries(byStatus.map((r) => [r.status, r.c])),
@@ -78,10 +88,11 @@ export async function GET(req: Request) {
     totals: totals[0],
     modules_24h: health,
     slowest5: [...health].sort((a, b) => b.avgMs - a.avgMs).slice(0, 5),
-    failing: health.filter((h) => h.status === "failing"),
+    failing: health.filter((h) => h.status === "failed" || h.status === "blocked" || h.status === "unavailable"),
     kpis: {
       runs_24h: res.length,
-      module_success_rate_24h: res.length ? Math.round((okRuns / res.length) * 100) : 0,
+      // النسبة تعني «تشغيلات منتجة»، لا مجرد انتهاء request بلا throw.
+      module_success_rate_24h: res.length ? Math.round((productiveRuns / res.length) * 100) : 0,
       errors_24h: { transient: res.filter((r) => !r.ok && r.errorKind === "transient").length, final: res.filter((r) => !r.ok && r.errorKind === "final").length, policy: res.filter((r) => !r.ok && r.errorKind === "policy").length },
       retries_24h: res.reduce((s, r) => s + (r.retries ?? 0), 0),
     },
@@ -92,7 +103,16 @@ export async function GET(req: Request) {
     for (const [k, v] of Object.entries(out.retention)) L.push(`nexus_investigations_retention{retention="${k}"} ${v}`);
     L.push(`nexus_active_entities ${running.length}`, `nexus_approvals_pending ${out.approvals_pending}`, `nexus_approvals_overdue ${out.approvals_overdue}`, `nexus_investigation_avg_total_ms ${out.leadership.avg_total_ms}`, `nexus_entities_total ${out.totals?.entities ?? 0}`, `nexus_entities_confirmed ${out.totals?.confirmed ?? 0}`);
     for (const h of health) {
-      L.push(`nexus_module_runs_24h{module="${h.module}"} ${h.runs}`, `nexus_module_errors_24h{module="${h.module}"} ${h.errors}`, `nexus_module_avg_ms{module="${h.module}"} ${h.avgMs}`);
+      L.push(
+        `nexus_module_runs_24h{module="${h.module}"} ${h.runs}`,
+        `nexus_module_errors_24h{module="${h.module}"} ${h.errors}`,
+        `nexus_module_avg_ms{module="${h.module}"} ${h.avgMs}`,
+        `nexus_module_outcomes_24h{module="${h.module}",outcome="productive"} ${h.productive}`,
+        `nexus_module_outcomes_24h{module="${h.module}",outcome="empty"} ${h.empty}`,
+        `nexus_module_outcomes_24h{module="${h.module}",outcome="blocked"} ${h.blocked}`,
+        `nexus_module_outcomes_24h{module="${h.module}",outcome="unavailable"} ${h.unavailable}`,
+        `nexus_module_outcomes_24h{module="${h.module}",outcome="failed"} ${h.failed}`,
+      );
     }
     return new NextResponse(L.join("\n") + "\n", { headers: { "content-type": "text/plain; version=0.0.4" } });
   }

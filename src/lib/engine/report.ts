@@ -84,8 +84,10 @@ export function buildPir(b: Bundle) {
     .filter((x) => x.count >= 2)
     .sort((a, b) => b.count - a.count)
     .map((x) => ({ ...x, modules: Array.from(x.modules) }));
-  const worked = health.filter((h) => h.successRate >= 80 && h.runs >= 1).map((h) => ({ module: h.module, name: MODULE_MAP.get(h.module)?.name ?? h.module, runs: h.runs, successRate: h.successRate }));
-  const failed = health.filter((h) => h.successRate < 50).map((h) => ({ module: h.module, name: MODULE_MAP.get(h.module)?.name ?? h.module, runs: h.runs, errors: h.errors, successRate: h.successRate }));
+  const worked = health.filter((h) => h.status === "productive").map((h) => ({ module: h.module, name: MODULE_MAP.get(h.module)?.name ?? h.module, runs: h.runs, successRate: h.successRate, productive: h.productive }));
+  const failed = health
+    .filter((h) => ["failed", "blocked", "unavailable"].includes(h.status))
+    .map((h) => ({ module: h.module, name: MODULE_MAP.get(h.module)?.name ?? h.module, runs: h.runs, errors: h.errors, successRate: h.successRate, status: h.status, blocked: h.blocked, unavailable: h.unavailable, failed: h.failed }));
   const slowest = [...health].sort((a, b) => b.avgMs - a.avgMs).slice(0, 5).map((h) => ({ module: h.module, avgMs: h.avgMs, maxMs: h.maxMs }));
   const stats = (b.inv.stats ?? {}) as Record<string, number>;
   const excluded = {
@@ -123,9 +125,9 @@ export function buildPir(b: Bundle) {
 export function pirToMarkdown(p: ReturnType<typeof buildPir>): string {
   const L: string[] = [];
   L.push(`# مراجعة ما بعد التشغيل (PIR) — تحقيق #${p.investigation.id}`, "", `- الهدف: \`${p.investigation.seed}\` (${TYPE_LABELS[p.investigation.type] ?? p.investigation.type}) · الحالة: ${p.investigation.status} · المالك: ${p.investigation.owner}`, `- وُلّدت: ${p.generated_at}`, "");
-  L.push("## مؤشرات القيادة (KPIs)", "", `| المؤشر | القيمة |`, `|---|---|`, `| الزمن الكلي | ${fmtDuration(p.kpis.totalMs)} |`, `| نسبة نجاح الوحدات | ${p.kpis.moduleSuccessRate}% |`, `| الجودة | ${p.kpis.quality.label} (عالية ${p.kpis.quality.high} · متوسطة ${p.kpis.quality.medium} · ضعيفة ${p.kpis.quality.low}) |`, `| نسبة المؤكّد | ${p.kpis.confirmedRatio}% |`, `| أعلى 3 مصادر | ${p.kpis.topSources.map((s) => `${s.module} (${s.entities})`).join(" · ") || "—"} |`, "");
-  L.push("## ما نجح", "", ...(p.worked.length ? p.worked.map((w) => `- ✅ ${w.name} — ${w.runs} تشغيل · ${w.successRate}%`) : ["- —"]), "");
-  L.push("## ما فشل", "", ...(p.failed.length ? p.failed.map((w) => `- ❌ ${w.name} — ${w.errors}/${w.runs} خطأ · نجاح ${w.successRate}%`) : ["- —"]), "");
+  L.push("## مؤشرات القيادة (KPIs)", "", `| المؤشر | القيمة |`, `|---|---|`, `| الزمن الكلي | ${fmtDuration(p.kpis.totalMs)} |`, `| نسبة التشغيلات المنتجة | ${p.kpis.moduleSuccessRate}% |`, `| الجودة | ${p.kpis.quality.label} (عالية ${p.kpis.quality.high} · متوسطة ${p.kpis.quality.medium} · ضعيفة ${p.kpis.quality.low}) |`, `| نسبة المؤكّد | ${p.kpis.confirmedRatio}% |`, `| أعلى 3 مصادر | ${p.kpis.topSources.map((s) => `${s.module} (${s.entities})`).join(" · ") || "—"} |`, "");
+  L.push("## ما كان منتجاً", "", ...(p.worked.length ? p.worked.map((w) => `- ✅ ${w.name} — ${w.productive}/${w.runs} منتج · ${w.successRate}%`) : ["- —"]), "");
+  L.push("## مصادر غير متاحة/محجوبة/فاشلة", "", ...(p.failed.length ? p.failed.map((w) => `- ⛔ ${w.name} — ${w.status} · محجوب ${w.blocked} · غير متاح ${w.unavailable} · فاشل ${w.failed}`) : ["- —"]), "");
   L.push("## ما تكرر", "", ...(p.repeated_errors.length ? p.repeated_errors.map((r) => `- ↻ [${r.code}] ${r.human} ×${r.count} (${r.kind}) — ${r.modules.join("، ")}`) : ["- —"]), "");
   L.push("## ما استُبعد", "", `- دون عتبة الصلة: ${p.excluded.below_threshold}`, `- اقتراحات منصة: ${p.excluded.platform_suggestions}`, `- أهملها المحلل: ${p.excluded.ignored_by_analyst}`, `- سقف العمق: ${p.excluded.depth_limit}`, `- أخطاء سياسة: ${p.excluded.policy_errors}`, `- عقد يتيمة: ${p.excluded.orphans}`, "");
   L.push("## الأبطأ", "", ...p.slowest.map((s) => `- ${s.module}: متوسط ${fmtDuration(s.avgMs)} · أقصى ${fmtDuration(s.maxMs)}`), "");

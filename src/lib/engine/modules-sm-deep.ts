@@ -461,7 +461,7 @@ async function doHarvest(handle: string, ctx: ModuleCtx, budgetMs: number, resum
     }
     readIds.add(id);
     try {
-      const res = await archiveHttp(`https://web.archive.org/web/${r.ts}id_/${r.original}`, { timeout: 15000, signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(Math.max(2000, deadline + 3000 - Date.now()))]), maxBytes: 1_500_000, retries: 2 });
+      const res = await archiveHttp(`https://web.archive.org/web/${r.ts}id_/${r.original}`, { timeout: 15000, signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(Math.max(2000, deadline + 3000 - Date.now()))]), maxBytes: 1_500_000, retries: 1 });
       if (!res.ok || !res.text) {
         failed++;
         failedIds.push(id);
@@ -562,10 +562,10 @@ const xArchiveTweets: ModuleDef = {
     // فشل CDX على كل النطاقات ≠ «لا توجد تغريدات» → خطأ مؤقت يُعاد تلقائياً
     if (!h.cdx_total && !prev && !Object.values(h0.by_host).some((v) => v > 0) && h0.errors.some((e) => e.startsWith("CDX") && /مشغول|HTTP 5|timeout|مهلة/i.test(e))) {
       harvestCache.delete(handle.toLowerCase());
-      return fail(`أرشيف Wayback مشغول مؤقتاً (CDX) — ${h0.errors.join(" · ")}`);
+      return ok({ handle, unavailable: true, outcome: "unavailable", unavailable_reason: "أرشيف Wayback مشغول مؤقتاً؛ أُجّل حصاد منشورات X", errors: h0.errors }, [], { engine: "wayback-json" });
     }
     if (!h.cdx_total)
-      return ok({ handle, archived_tweets: 0, cdx_by_host: h.by_host, errors: h.errors, note: "لا توجد تغريدات مؤرشفة لهذا المعرّف في Wayback (twitter.com / x.com / mobile.twitter.com)." }, [], { engine: "wayback-json" });
+      return ok({ handle, archived_tweets: 0, cdx_by_host: h.by_host, errors: h.errors, empty: true, empty_reason: "لا توجد تغريدات مؤرشفة لهذا المعرّف في Wayback (twitter.com / x.com / mobile.twitter.com)." }, [], { engine: "wayback-json" });
 
     const own = h.tweets.filter((t) => !t.author || t.author.toLowerCase() === handle.toLowerCase());
     // حالة كل تغريدة الآن (أحدث 30) — syndication tombstone
@@ -1016,7 +1016,7 @@ const tiktokDeep: ModuleDef = {
       const snap = archived.get(id);
       if (snap) {
         try {
-          const r = await archiveHttp(`https://web.archive.org/web/${snap.ts}id_/${snap.original}`, { timeout: 18000, signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(Math.max(2000, deadline - 12_000 - Date.now()))]), maxBytes: 3_000_000, retries: 2 });
+          const r = await archiveHttp(`https://web.archive.org/web/${snap.ts}id_/${snap.original}`, { timeout: 18000, signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(Math.max(2000, deadline - 12_000 - Date.now()))]), maxBytes: 3_000_000, retries: 1 });
           if (r.ok) {
             const sc = ttUniversal(r.text);
             const item = o(o(o(sc?.["webapp.video-detail"]).itemInfo).itemStruct);

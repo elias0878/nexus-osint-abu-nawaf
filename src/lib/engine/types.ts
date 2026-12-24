@@ -26,6 +26,9 @@ export interface Candidate {
   data?: Record<string, unknown>;
 }
 
+/** الدلالة الإنتاجية لتشغيل الوحدة؛ «ok» التقني وحده لا يعني أنها أنتجت دليلاً. */
+export type ModuleOutcome = "productive" | "empty" | "blocked" | "unavailable" | "failed";
+
 export interface ModuleOutput {
   ok: boolean;
   engine?: string;

@@ -382,7 +382,7 @@ async function buildReportCore(id: number, o: ReportOpts): Promise<{ html: strin
     ]
       .map((x) => `<li>${x}</li>`)
       .join("") || "<li>لا نتائج مثبتة بعد.</li>"}</ul>
-    <div class="note">حالة التحقيق: <b>${w.status === "final" ? "نهائي" : `غير مكتمل — ${w.completion_pct}%`}</b> · الجودة: ${esc(pir.kpis.quality.label)} · نسبة نجاح الوحدات ${pir.kpis.moduleSuccessRate}% · المدة ${esc(fmtDuration(pir.kpis.totalMs))}</div>`,
+    <div class="note">حالة التحقيق: <b>${w.status === "final" ? "نهائي" : `غير مكتمل — ${w.completion_pct}%`}</b> · الجودة: ${esc(pir.kpis.quality.label)} · نسبة التشغيلات المنتجة ${pir.kpis.moduleSuccessRate}% · المدة ${esc(fmtDuration(pir.kpis.totalMs))}</div>`,
   );
 
   // ملاحظات المحلل وتوصياته (إضافة من واجهة التخصيص)
@@ -713,9 +713,9 @@ async function buildReportCore(id: number, o: ReportOpts): Promise<{ html: strin
   // 12) الجودة والمراجعة
   add("quality", 
     "الجودة ومراجعة ما بعد التشغيل",
-    `<table class="kv"><tr><th>الزمن الكلي</th><td>${esc(fmtDuration(pir.kpis.totalMs))}</td></tr><tr><th>نسبة نجاح الوحدات</th><td>${pir.kpis.moduleSuccessRate}%</td></tr><tr><th>الجودة</th><td>${esc(pir.kpis.quality.label)} (عالية ${pir.kpis.quality.high} · متوسطة ${pir.kpis.quality.medium} · ضعيفة ${pir.kpis.quality.low})</td></tr><tr><th>نسبة المثبت</th><td>${pir.kpis.confirmedRatio}% (حد ${T}%)</td></tr><tr><th>المستبعد</th><td>دون العتبة ${pir.excluded.below_threshold} · اقتراحات منصة ${pir.excluded.platform_suggestions} · أهملها المحلل ${pir.excluded.ignored_by_analyst} · سقف العمق ${pir.excluded.depth_limit}</td></tr></table>
-    <h3>ما نجح</h3><ul>${pir.worked.map((x) => `<li>${esc(x.name)} — ${x.runs} تشغيل · ${x.successRate}%</li>`).join("") || "<li>—</li>"}</ul>
-    <h3>ما فشل</h3><ul>${pir.failed.map((x) => `<li>${esc(x.name)} — ${x.errors}/${x.runs} خطأ</li>`).join("") || "<li>—</li>"}</ul>
+    `<table class="kv"><tr><th>الزمن الكلي</th><td>${esc(fmtDuration(pir.kpis.totalMs))}</td></tr><tr><th>نسبة التشغيلات المنتجة</th><td>${pir.kpis.moduleSuccessRate}%</td></tr><tr><th>الجودة</th><td>${esc(pir.kpis.quality.label)} (عالية ${pir.kpis.quality.high} · متوسطة ${pir.kpis.quality.medium} · ضعيفة ${pir.kpis.quality.low})</td></tr><tr><th>نسبة المثبت</th><td>${pir.kpis.confirmedRatio}% (حد ${T}%)</td></tr><tr><th>المستبعد</th><td>دون العتبة ${pir.excluded.below_threshold} · اقتراحات منصة ${pir.excluded.platform_suggestions} · أهملها المحلل ${pir.excluded.ignored_by_analyst} · سقف العمق ${pir.excluded.depth_limit}</td></tr></table>
+    <h3>ما كان منتجاً</h3><ul>${pir.worked.map((x) => `<li>${esc(x.name)} — ${x.productive}/${x.runs} منتج · ${x.successRate}%</li>`).join("") || "<li>—</li>"}</ul>
+    <h3>مصادر غير متاحة/محجوبة/فاشلة</h3><ul>${pir.failed.map((x) => `<li>${esc(x.name)} — ${esc(x.status)} · محجوب ${x.blocked} · غير متاح ${x.unavailable} · فاشل ${x.failed}</li>`).join("") || "<li>—</li>"}</ul>
     <h3>الدروس المستفادة</h3><ul>${pir.lessons.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>
     ${s?.limits.length ? `<h3>حدود وملاحظات منهجية</h3><ul>${s.limits.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>` : ""}`,
   );

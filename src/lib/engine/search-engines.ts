@@ -11,7 +11,7 @@
 //     القريبة من الذكر — ويؤكّد وجود الهدف في الصفحة حتى لو لم يظهر في مقتطف المحرك.
 import * as cheerio from "cheerio";
 import { parsePhoneNumberFromString } from "libphonenumber-js";
-import { classifyUrl } from "@/lib/detect";
+import { classifyUrl, isXPostUrl } from "@/lib/detect";
 import { loadEngineBlocks, persistEngineBlock, recordEngineSuccess, recordEngineUse } from "./module-stats";
 import { geoHttp } from "./relay";
 import { countryHints } from "./phone-miner";
@@ -52,6 +52,7 @@ const HTML_HEADERS = { "user-agent": BROWSER_UA, accept: "text/html,application/
 // وinstances المتعددة — سابقاً كانت Map في الذاكرة فقط فتضيع مع كل دفعة وتُعاد محاولة المحجوب.
 
 const breaker = new Map<string, { until: number; reason: string }>();
+const failureStreak = new Map<EngineId, number>();
 export class EngineBlocked extends Error {}
 
 async function guard(id: EngineId) {
@@ -67,6 +68,13 @@ async function guard(id: EngineId) {
 function trip(id: EngineId, reason: string, minutes = 10) {
   breaker.set(id, { until: Date.now() + minutes * 60_000, reason });
   void persistEngineBlock(id, reason);
+}
+/** أخطاء الشبكة/5xx المتكررة ليست نتائج فارغة؛ نفتَح القاطع بعد مرتين كي لا تتكرر على كل كيان. */
+function noteEngineFailure(id: EngineId, message: string) {
+  if (!/(timeout|timed out|HTTP 5\d\d|fetch failed|network|ECONN|ENOTFOUND|EAI_AGAIN)/i.test(message)) return;
+  const n = (failureStreak.get(id) ?? 0) + 1;
+  failureStreak.set(id, n);
+  if (n >= 2) trip(id, "أخطاء شبكة/خادم متكررة", 5);
 }
 export async function isEngineBlocked(id: EngineId): Promise<boolean> {
   try {
@@ -427,11 +435,15 @@ export async function multiSearch(q: string, o: MultiSearchOpts): Promise<{ hits
           dropped = r.length - rel.length;
           r = rel;
         }
-        if (r.length) void recordEngineSuccess(id); // نتائج حقيقية = المحرك يعمل (يسجّل ok=true في api_status)
+        failureStreak.delete(id);
+        if (r.length) {
+          void recordEngineSuccess(id); // نتائج حقيقية = المحرك يعمل (يسجّل ok=true في api_status)
+        }
         hits.push(...r);
         stats.push({ engine: id, label: ENGINE_LABELS[id], status: r.length ? "ok" : "empty", total: r.length, ms: Date.now() - t0, ...(dropped ? { off_topic: dropped } : {}) });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
+        if (!(e instanceof EngineBlocked)) noteEngineFailure(id, msg);
         stats.push({ engine: id, label: ENGINE_LABELS[id], status: e instanceof EngineBlocked ? "blocked" : "error", total: 0, ms: Date.now() - t0, error: msg.slice(0, 140) });
       }
     }),
@@ -446,6 +458,7 @@ export const QUOTE_RESPECTING = new Set(["yahoo_jp", "seznam", "brave", "bing", 
 
 export interface PageRead {
   url: string;
+  /** true only when usable page content was actually obtained, not merely an HTTP shell/error page. */
   ok: boolean;
   via: "direct" | "reader" | "none";
   status?: number;
@@ -472,6 +485,18 @@ export interface PageRead {
   /** طول النص المقروء فعلاً (لتمييز «قُرئت ولا تذكر الهدف» عن «صفحة فارغة/جافاسكربت») */
   text_len?: number;
   error?: string;
+}
+
+/** عدادات صادقة: المحاولة لا تصبح «قراءة» إلا حين عاد محتوى صالح، والتحقق يتطلب وجود الهدف في المحتوى. */
+export function countPageReads(reads: readonly PageRead[]): { attempted: number; read: number; verified: number } {
+  let read = 0;
+  let verified = 0;
+  for (const page of reads) {
+    if (!page.ok) continue;
+    read++;
+    if (page.term_found) verified++;
+  }
+  return { attempted: reads.length, read, verified };
 }
 
 const ERROR_PAGE_RE = /(Ray ID|Error code 5\d\d|Attention Required! \| Cloudflare|Just a moment\.\.\.|Checking your browser|Access denied|403 Forbidden|404 Not Found|Page not found|This page (?:isn't|is not) available|Something went wrong, but don.t fret|verify you are human|Enable JavaScript and cookies to continue)/i;
@@ -506,7 +531,9 @@ function findPublished(p: ReturnType<typeof parsePage>, html: string): string | 
 export async function readSearchPage(url: string, term: string, kind: "phone" | "handle" | "text", signal: AbortSignal): Promise<PageRead> {
   const out: PageRead = { url, ok: false, via: "none", term_found: false, term_count: 0, mentions: [], emails_near: [], phones_near: [], emails: [], phones: [], socials: [] };
   const cls = classifyUrl(url);
+  const xPost = isXPostUrl(url);
   if (cls) out.platform = cls.platform;
+  else if (xPost) out.platform = "x";
   let text = "";
   let html = "";
   let links: string[] = [];
@@ -529,9 +556,13 @@ export async function readSearchPage(url: string, term: string, kind: "phone" | 
       out.published = findPublished(p, html);
       out.emails = p.emails.slice(0, 12);
       out.phones = p.phones.slice(0, 8);
-      out.kind = /profile/i.test(p.ogType) ? "profile" : /article|video|music/i.test(p.ogType) ? (cls ? "post" : "article") : cls ? "profile" : "page";
+      out.kind = /profile/i.test(p.ogType) ? "profile" : /article|video|music/i.test(p.ogType) ? (cls || xPost ? "post" : "article") : xPost ? "post" : cls ? "profile" : "page";
       // نص الصفحة الكامل يشمل الوصف (صفحات المنصات تضع المحتوى في og:description فقط)
       text = `${out.title ?? ""} — ${out.description ?? ""} — ${text}`;
+    } else if (!r.ok) {
+      out.error = `HTTP ${r.status}`;
+    } else {
+      out.error = "الاستجابة ليست محتوى نصياً قابلاً للقراءة";
     }
   } catch (e) {
     out.error = (e instanceof Error ? e.message : String(e)).slice(0, 120);
@@ -552,16 +583,30 @@ export async function readSearchPage(url: string, term: string, kind: "phone" | 
       out.phones = [...new Set([...out.phones, ...extractPhones(body.slice(0, 25000))])].slice(0, 10);
       out.image ||= body.match(/!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/)?.[1];
       out.site ||= hostOf(url);
-      out.kind ||= cls ? "profile" : "page";
+      out.kind ||= xPost ? "post" : cls ? "profile" : "page";
     }
   }
-  if (!text) return out;
+  if (!text) {
+    out.error ||= "لم يصل محتوى قابل للقراءة";
+    return out;
+  }
   // صفحات الخطأ/التحدّي (Cloudflare وغيرها) ليست محتوى — لا تُحتسب قراءة ولا تُستخرج منها مقاطع
   if (ERROR_PAGE_RE.test(text.slice(0, 3000))) {
     out.error = "صفحة خطأ/تحدٍّ آلي بدل المحتوى";
     out.via = "none";
     out.title = undefined;
     out.description = undefined;
+    return out;
+  }
+  // X يعيد كثيراً HTML ناجحاً بعنوان «X» لكنه مجرد غلاف/صفحة دخول بلا المنشور أو الملف.
+  // HTTP 200 هنا لا يساوي قراءة محتوى، فلا نجعله تأكيداً للمقتطف أو نجاحاً في عداد الصفحات.
+  const genericXShell =
+    out.platform === "x" &&
+    /^(?:x|twitter)$/i.test((out.title ?? "").trim()) &&
+    !termPattern(term, kind).test(kind === "phone" ? toAsciiDigits(text) : normAr(text));
+  if (genericXShell) {
+    out.error = "واجهة X عامة بلا محتوى قابل للتحقق";
+    out.via = "none";
     return out;
   }
   out.ok = true;

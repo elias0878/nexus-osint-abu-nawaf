@@ -473,10 +473,16 @@ const NON_MASTODON_EXTRA =
 const NON_MASTODON_HOSTS =
   /^(medium\.com|www\.medium\.com|tiktok\.com|www\.tiktok\.com|m\.tiktok\.com|vm\.tiktok\.com|youtube\.com|www\.youtube\.com|m\.youtube\.com|x\.com|twitter\.com|tumblr\.com|substack\.com|threads\.net|www\.threads\.net|instagram\.com|www\.instagram\.com|flipboard\.com|unsplash\.com|www\.unsplash\.com|replit\.com|glitch\.com|hashnode\.com|observablehq\.com|producthunt\.com|www\.producthunt\.com|gamejolt\.com|odysee\.com|teletype\.in|bento\.me)$/i;
 
+/** رابط منشور X/Twitter، لا ملف الحساب. إبقاؤه رابطاً يمنع ترقية صاحب المنشور تلقائياً. */
+export function isXPostUrl(input: string): boolean {
+  const s = input.trim();
+  return /^(?:https?:\/\/)?(?:www\.|mobile\.|m\.)?(?:twitter|x)\.com\/(?:(?:i\/web\/)?[A-Za-z0-9_]{1,15}\/status\/\d+|i\/status\/\d+)(?:[/?#]|$)/i.test(s);
+}
+
 /** يصنّف رابطاً (مع/بدون مخطط) إلى حساب منصّة إن أمكن */
 export function classifyUrl(input: string): UrlClass | null {
   const s = input.trim();
-  if (!s || /\s/.test(s)) return null;
+  if (!s || /\s/.test(s) || isXPostUrl(s)) return null;
   for (const r of RULES) {
     const m = s.match(r.re);
     if (!m) continue;

@@ -411,13 +411,16 @@ const profileHistory: ModuleDef = {
         errs.push(`${x.t}: ${x.err ?? "فشل"}`);
       }
     }
-    if (!rows.length) return fail(errs[0] ?? "لا لقطات أرشيفية لهذا الملف", { targets, errors: errs });
+    if (!rows.length) {
+      if (errs.length === targets.length) return ok({ targets, errors: errs, unavailable: true, outcome: "unavailable", unavailable_reason: "أرشيف Wayback غير متاح مؤقتاً؛ أُجّل تاريخ الملف" }, [], { engine: "wayback-profile" });
+      return ok({ targets, snapshots_total: 0, errors: errs, empty: true, empty_reason: "لا لقطات أرشيفية لهذا الملف" }, [], { engine: "wayback-profile" });
+    }
     rows.sort((a, b) => a.ts.localeCompare(b.ts));
 
     const sampleN = ctx.opts.deepArchive ? 10 : 5;
     const pick = sampleEven(rows, sampleN);
     const snaps = (await pool(pick, 3, (r) => parseProfileSnapshot(r.ts, r.orig, ctx.signal, deadline))).filter((s): s is Snap => s !== null);
-    if (!snaps.length) return fail("تعذّر تحميل أي لقطة من الأرشيف (مشغول أو محجوب مؤقتاً)", { targets, sampled: pick.length });
+    if (!snaps.length) return ok({ targets, sampled: pick.length, unavailable: true, outcome: "unavailable", unavailable_reason: "تعذّر تحميل أي لقطة من الأرشيف (مشغول أو محجوب مؤقتاً)" }, [], { engine: "wayback-profile" });
     snaps.sort((a, b) => (a.at ?? "").localeCompare(b.at ?? ""));
 
     const ownUrl = profileUrlFor(type, value) ?? value;

@@ -49,7 +49,19 @@ export async function GET(req: Request, { params }: Ctx) {
     db.select().from(entities).where(eq(entities.investigationId, id)).orderBy(asc(entities.id)),
     db.select({ id: edges.id, source: edges.source, target: edges.target, relation: edges.relation, module: edges.module }).from(edges).where(eq(edges.investigationId, id)),
     db
-      .select({ id: results.id, entityId: results.entityId, module: results.module, engine: results.engine, ok: results.ok, durationMs: results.durationMs, createdAt: results.createdAt, error: results.error, errorKind: results.errorKind, retries: results.retries })
+      .select({
+        id: results.id,
+        entityId: results.entityId,
+        module: results.module,
+        engine: results.engine,
+        ok: results.ok,
+        durationMs: results.durationMs,
+        createdAt: results.createdAt,
+        error: results.error,
+        errorKind: results.errorKind,
+        outcome: sql<string | null>`coalesce(${results.data}->>'outcome', case when ${results.ok} = 0 then case when ${results.errorKind} = 'policy' then 'blocked' else 'failed' end when coalesce(${results.data}->>'unavailable', 'false') = 'true' or (${results.data}->>'skipped') is not null then 'unavailable' when coalesce(${results.data}->>'empty', 'false') = 'true' then 'empty' else 'productive' end)`,
+        retries: results.retries,
+      })
       .from(results)
       .where(eq(results.investigationId, id))
       .orderBy(desc(results.id))

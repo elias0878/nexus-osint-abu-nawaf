@@ -804,9 +804,9 @@ const archiveContent: ModuleDef = {
       ghostSearch(target, ctx.signal).catch(() => []),
     ]);
     const all = [...wb, ...aq].sort((a, b) => a.ts.localeCompare(b.ts));
-    // مهلة/انشغال Wayback ≠ «لا لقطات»: خطأ مؤقت يعيده المحرك (الطلب المشترك يكتمل في الخلفية فتنجح الإعادة من الذاكرة)
+    // مهلة/انشغال Wayback ≠ «لا لقطات»: نؤجّل المصدر بدل إعادة تشغيل ثقيلة في الدفعة نفسها.
     if (!all.length && !gh.length && errors.some((e) => e.startsWith("Wayback") && /timeout|مهلة|مشغول|HTTP 5/i.test(e)))
-      return fail(`أرشيف Wayback مشغول مؤقتاً (timeout) — ${errors.join(" · ")}`);
+      return ok({ target, snapshots_total: 0, ghostarchive: [], errors, unavailable: true, outcome: "unavailable", unavailable_reason: "أرشيف Wayback مشغول مؤقتاً؛ أُجّل قارئ محتوى الأرشيف" }, [], { engine: "archive-content" });
     if (!all.length && !gh.length) {
       return ok(
         {
@@ -814,7 +814,8 @@ const archiveContent: ModuleDef = {
           snapshots_total: 0,
           ghostarchive: [],
           errors,
-          note: "لا توجد لقطات محفوظة لهذا الهدف في Wayback أو arquivo.pt أو ghostarchive.",
+          empty: true,
+          empty_reason: "لا توجد لقطات محفوظة لهذا الهدف في Wayback أو arquivo.pt أو ghostarchive.",
         },
         [],
         { engine: "archive-content" },

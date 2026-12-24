@@ -10,7 +10,7 @@ import { MODULES, MODULE_MAP } from "./registry";
 import { expandShortLinks, harvestModule, mergeCandidates } from "./text-miner";
 import { after } from "next/server";
 import { randomUUID } from "node:crypto";
-import type { AnchorProfile, Candidate, CtxEntity, ModuleCtx, ModuleDef, ModuleOutput, Origin } from "./types";
+import type { AnchorProfile, Candidate, CtxEntity, ModuleCtx, ModuleDef, ModuleOutput, ModuleOutcome, Origin } from "./types";
 import { bumpKeyUse } from "./key-usage";
 import { fetchAvatarDhash, getKeys, handleEntropy, hostOf, isBoilerplate, isGenericHandle, looksLikeRealName, pool } from "./util";
 import { recordModuleStat, setToolsCooldown, toolsCoolingDown } from "./module-stats";
@@ -40,7 +40,7 @@ interface RunState {
   /** P-03/P-11: أزمنة الوحدات */
   startedAt?: number;
   /** تعلم حيّ: أداء الوحدات في هذه الجلسة (مفيد/فارغ/فشل) — يعيد ترتيب الوحدات لاحقاً تلقائياً */
-  feedback?: Map<string, { useful: number; empty: number; fails: number; policy?: number }>;
+  feedback?: Map<string, { useful: number; empty: number; fails: number; policy?: number; unavailable?: number }>;
   /** معرّف عقد التشغيل (lease) */
   runnerId: string;
   /** انتهت ميزانية هذا الاستدعاء (serverless) — يُستكمل في استدعاء لاحق دون إنهاء */
@@ -69,6 +69,17 @@ const RUN_BUDGET_MS = SERVERLESS ? Number(process.env.NEXUS_RUN_BUDGET_SEC ?? 17
 /** كم صورة منشور للهدف المؤكّد تُحلَّل بعمق (بحث عكسي + قراءة النص داخلها) في التحقيق الواحد */
 const PHOTO_LEADS = Number(process.env.NEXUS_PHOTO_LEADS ?? 6);
 const MAX_MODULE_SEC = Number(process.env.NEXUS_MAX_MODULE_SEC ?? 90);
+/** الوحدات البعيدة الثقيلة لا تُشغَّل متوازية ولا تُستهلك لها مهلة كاملة لكل إعادة. */
+const HEAVY_MODULE_RE = /^(?:x_(?:archive(?:_tweets)?|deleted|profile|osint|media|engagement)|archive_(?:harvest|deep|content)|wayback(?:_profile_history)?|tiktok_deep|wmn_enum|web_search|subdomain_passive|domain_intel)$/;
+const X_REMOTE_RE = /^(?:x_profile|x_osint)$/;
+const isHeavyModule = (id: string) => HEAVY_MODULE_RE.test(id);
+const isExpensiveRemoteModule = (id: string) => isHeavyModule(id) || X_REMOTE_RE.test(id);
+function effectiveModuleTimeoutSec(state: RunState, mod: ModuleDef): number {
+  if (mod.id === "external_tools") return Math.min(SERVERLESS ? 55 : 75, Math.max(25, state.opts.moduleTimeoutSec));
+  if (isHeavyModule(mod.id)) return Math.min(state.opts.moduleTimeoutSec, SERVERLESS ? 42 : 60);
+  if (X_REMOTE_RE.test(mod.id)) return Math.min(state.opts.moduleTimeoutSec, SERVERLESS ? 30 : 45);
+  return state.opts.moduleTimeoutSec;
+}
 /** أقصى عدد جولات للحصاد التدريجي (قراءة دفعات متتالية من لقطات الأرشيف عبر الدفعات/الاستكمال) */
 const PARTIAL_MAX_ROUNDS = Number(process.env.NEXUS_PARTIAL_ROUNDS ?? 6);
 const LEASE_SEC = 60;
@@ -715,12 +726,12 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
 
 /* ----------------------------- تشغيل وحدة ----------------------------- */
 
-function makeCtx(state: RunState, ent: CtxEntity, keys: Record<string, string>, signal: AbortSignal, unit?: string): ModuleCtx {
+function makeCtx(state: RunState, ent: CtxEntity, keys: Record<string, string>, signal: AbortSignal, unit?: string, moduleTimeoutSec?: number): ModuleCtx {
   // المرشّح القوي: تُرفع عنه بوابة «تطابق غير مؤكّد» داخل الوحدات (corroborated=false) ليُحلَّل كاملاً
   if (ent.data?.provisional === true && ent.data?.corroborated !== true) ent = { ...ent, data: { ...ent.data, corroborated: undefined } };
   return {
     entity: ent,
-    opts: state.opts,
+    opts: moduleTimeoutSec == null ? state.opts : { ...state.opts, moduleTimeoutSec },
     keys,
     signal,
     seedHandles: state.handles,
@@ -752,19 +763,20 @@ function makeCtx(state: RunState, ent: CtxEntity, keys: Record<string, string>, 
 
 async function execModule(state: RunState, mod: ModuleDef, ent: CtxEntity, keys: Record<string, string>): Promise<{ out: ModuleOutput; ms: number }> {
   const t0 = Date.now();
-  // وحدة الجسر للأدوات: على serverless قد تستأنف التثبيت عند أول استخدام (مرة/نسخة) — نمنحها مهلة موسّعة
-  const timeoutMs = (mod.id === "external_tools" ? Math.max(state.opts.moduleTimeoutSec, 240) : state.opts.moduleTimeoutSec) * 1000;
+  // حدود مخصّصة للمصادر البطيئة: لا نسمح لتثبيت CLI أو Wayback/X بحجز كامل دفعة serverless.
+  const timeoutSec = effectiveModuleTimeoutSec(state, mod);
+  const timeoutMs = timeoutSec * 1000;
   // التحديث 2026-12-20: تعطيل اختياري (NEXUS_TOOLS_MODE=off) + تهدئة 10 دقائق بعد فشل تثبيت/مهلة
   // حتى لا تتكرر أخطاء 58ث في كل تشغيل (سابقاً كان كل استدعاء يعيد محاولة التثبيت الفاشلة بلا فائدة)
   if (mod.id === "external_tools") {
     if (process.env.NEXUS_TOOLS_MODE === "off") {
-      return { out: { ok: true, data: { empty: true, skipped: "الأدوات الخارجية معطّلة عبر NEXUS_TOOLS_MODE=off" }, candidates: [] }, ms: 0 };
+      return { out: { ok: true, data: { skipped: "الأدوات الخارجية معطّلة عبر NEXUS_TOOLS_MODE=off", unavailable: true, outcome: "unavailable" }, candidates: [] }, ms: 0 };
     }
     if (await toolsCoolingDown()) {
       return {
         out: {
           ok: true,
-          data: { empty: true, skipped: "الأدوات الخارجية في فترة تهدئة (10 دقائق) بعد فشل تثبيت/مهلة سابق — أعد المحاولة لاحقاً أو استخدم وضع VPS (NEXUS_TOOLS_ROOT)" },
+          data: { skipped: "الأدوات الخارجية في فترة تهدئة (10 دقائق) بعد فشل تثبيت/مهلة سابق — أعد المحاولة لاحقاً أو استخدم وضع VPS (NEXUS_TOOLS_ROOT)", unavailable: true, outcome: "unavailable" },
           candidates: [],
         },
         ms: 0,
@@ -785,13 +797,13 @@ async function execModule(state: RunState, mod: ModuleDef, ent: CtxEntity, keys:
         return v;
       },
     });
-    const ctx = makeCtx(state, ent, trackedKeys, ac.signal, mod.id);
+    const ctx = makeCtx(state, ent, trackedKeys, ac.signal, mod.id, timeoutSec);
     const flushUse = () => used.size && void bumpKeyUse(Array.from(used));
     const out = await Promise.race([
       mod.run(ctx),
       new Promise<ModuleOutput>((_, rej) =>
         ac.signal.addEventListener("abort", () =>
-          rej(new Error(state.cutoff ? "قُطع عند نهاية الدفعة — يُستكمل" : state.controller.signal.aborted ? "أُوقف يدوياً" : `انتهت مهلة الوحدة (${state.opts.moduleTimeoutSec}ث)`)),
+          rej(new Error(state.cutoff ? "قُطع عند نهاية الدفعة — يُستكمل" : state.controller.signal.aborted ? "أُوقف يدوياً" : `انتهت مهلة الوحدة (${timeoutSec}ث)`)),
         ),
       ),
     ]);
@@ -823,12 +835,39 @@ function isNoDataError(err: unknown): boolean {
 /** P-06: تراجع أُسّي للأخطاء المؤقتة: 1.5ث ← 3ث ← 6ث */
 const RETRY_MAX = 3;
 const backoff = (n: number) => 1500 * 2 ** n;
+const UNAVAILABLE_RE = /لا أدوات مثبّتة|الأدوات الخارجية|غير متاح.*(?:خدمة|بيئة|مزوّد)|(?:wayback|أرشيف).*(?:مشغول|timeout|مهلة|HTTP 5|غير متاح)|not installed|missing (?:tool|binary)|ENOENT|unsupported runtime|يتطلب.*(?:تثبيت|بيئة)/i;
+
+function dataRecord(data: unknown): Record<string, unknown> {
+  return data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : {};
+}
+
+/** «ok» يعني أن الاستدعاء انتهى فقط؛ هذه الدالة تعطيه دلالة تشغيلية صادقة تُخزّن مع النتيجة. */
+function classifyModuleOutcome(out: ModuleOutput, cls: ReturnType<typeof classifyError> | null): ModuleOutcome {
+  const data = dataRecord(out.data);
+  const declared = data.outcome;
+  if (declared === "productive" || declared === "empty" || declared === "blocked" || declared === "unavailable" || declared === "failed") return declared;
+  if (!out.ok) {
+    if (UNAVAILABLE_RE.test(String(out.error ?? ""))) return "unavailable";
+    return cls?.kind === "policy" ? "blocked" : "failed";
+  }
+  if (data.unavailable === true || typeof data.skipped === "string") return "unavailable";
+  if (data.blocked === true) return "blocked";
+  if (data.empty === true) return "empty";
+  return "productive";
+}
+
+function stampModuleOutcome(out: ModuleOutput, outcome: ModuleOutcome): ModuleOutput {
+  const data = dataRecord(out.data);
+  return { ...out, data: { ...data, outcome } };
+}
 
 async function runModuleOnEntity(state: RunState, mod: ModuleDef, row: CtxEntity, keys: Record<string, string>, manual: boolean): Promise<number> {
   let { out, ms } = await execModule(state, mod, row, keys);
   let retries = 0;
-  while (!out.ok && !state.stopped && !overBudget(state) && retries < RETRY_MAX && classifyError(out.error).retryable) {
-    await addLog(state.id, "warn", `↻ ${mod.id}: ${row.value} — خطأ مؤقت (${classifyError(out.error).code})، إعادة تلقائية ${retries + 1}/${RETRY_MAX} بعد ${backoff(retries) / 1000}ث`, mod.id);
+  // المصادر الثقيلة لها fallback/استكمال لاحق، لا ثلاث محاولات متتالية تستنزف الدفعة ذاتها.
+  const retryMax = isExpensiveRemoteModule(mod.id) ? 0 : RETRY_MAX;
+  while (!out.ok && !state.stopped && !overBudget(state) && retries < retryMax && classifyError(out.error).retryable) {
+    await addLog(state.id, "warn", `↻ ${mod.id}: ${row.value} — خطأ مؤقت (${classifyError(out.error).code})، إعادة تلقائية ${retries + 1}/${retryMax} بعد ${backoff(retries) / 1000}ث`, mod.id);
     await sleep(backoff(retries));
     retries++;
     const r = await execModule(state, mod, row, keys);
@@ -847,12 +886,15 @@ async function runModuleOnEntity(state: RunState, mod: ModuleDef, row: CtxEntity
     out = { ...out, ok: true, candidates: [], data: { ...(out.data ?? {}), empty: true, empty_reason: String(out.error ?? "").slice(0, 200) } };
   }
   const cls = out.ok ? null : classifyError(out.error);
+  const outcome = classifyModuleOutcome(out, cls);
+  out = stampModuleOutcome(out, outcome);
 
-  // إحصاءات الأداء المعمّرة لكل وحدة (تشغيلات/نجاح/خطأ/فارغ/زمن/مرشحين) — التحديث 2026-12-20
+  // إحصاءات الأداء المعمّرة: المنتج/الفارغ/المحجوب/غير المتاح/الفاشل منفصلة عن نجاح النقل التقني.
   void recordModuleStat(mod.id, {
     ok: out.ok,
     err: !out.ok,
-    empty: Boolean((out.data as Record<string, unknown> | undefined)?.empty),
+    empty: outcome === "empty",
+    outcome,
     ms,
     cands: out.ok ? out.candidates.length : 0,
   });
@@ -998,30 +1040,33 @@ async function runModuleOnEntity(state: RunState, mod: ModuleDef, row: CtxEntity
   {
     const candN = out.candidates?.length ?? 0;
     const dur = Math.round(ms / 100) / 10;
-    if (out.ok) await pushTimeline(state.id, `mod_ok:${mod.id}`, `${row.value.slice(0, 60)} · ${candN} مرشّح · ${dur}ث`);
+    if (outcome === "productive") await pushTimeline(state.id, `mod_ok:${mod.id}`, `${row.value.slice(0, 60)} · ${candN} مرشّح · ${dur}ث`);
+    else if (outcome === "empty") await pushTimeline(state.id, `mod_empty:${mod.id}`, `${row.value.slice(0, 60)} · ${dur}ث`);
+    else if (outcome === "unavailable" || outcome === "blocked") await pushTimeline(state.id, `mod_unavailable:${mod.id}`, `${row.value.slice(0, 60)} · ${outcome} · ${dur}ث`);
     else await pushTimeline(state.id, `mod_err:${mod.id}`, `${row.value.slice(0, 60)} · ${dur}ث`);
   }
-  // تعلّم حيّ: نحدّث ذاكرة أداء الوحدة لهذه الجلسة (تُغذّي ترتيب بقية الكيانات فوراً)
+  // تعلّم حيّ: الحالة الإنتاجية، لا HTTP/ok وحده، هي التي تقود ترتيب الوحدات التالية.
   {
     if (!state.feedback) state.feedback = new Map();
-    const fb = state.feedback.get(mod.id) ?? { useful: 0, empty: 0, fails: 0, policy: 0 };
-    if (!out.ok) {
-      fb.fails++;
-      // P-26: حجب منصة/مصادقة (policy) يتكرر لكل الكيانات → عدّاد مستقل يوصل الوحدة للتخطي بعد 3
-      if (cls?.kind === "policy") fb.policy = (fb.policy ?? 0) + 1;
-    } else if ((out.data as { empty?: unknown })?.empty === true) fb.empty++;
-    else if (typeof (out.data as { skipped?: unknown })?.skipped === "string") {
-      /* تخطّي شرطي (مثال: «غير مؤكّد») — لا يُحتسب فراغاً كي لا تُقتل الوحدة بسبب ثقة الكيان لا فائدتها */
-    } else if ((out.candidates?.length ?? 0) > 0 || Object.keys((out.data ?? {}) as object).length > 2) fb.useful++;
-    else fb.empty++;
+    const fb = state.feedback.get(mod.id) ?? { useful: 0, empty: 0, fails: 0, policy: 0, unavailable: 0 };
+    if (outcome === "productive") fb.useful++;
+    else if (outcome === "empty") fb.empty++;
+    else if (outcome === "blocked") fb.policy = (fb.policy ?? 0) + 1;
+    else if (outcome === "unavailable") fb.unavailable = (fb.unavailable ?? 0) + 1;
+    else fb.fails++;
     state.feedback.set(mod.id, fb);
   }
-  const skippedMsg = out.ok && typeof (out.data as { skipped?: unknown })?.skipped === "string";
-  const emptyMsg = out.ok && (out.data as { empty?: unknown })?.empty === true;
-  if (emptyMsg) await addLog(state.id, "info", `${mod.id}: ${row.value} → ∅ لا نتائج (${String((out.data as { empty_reason?: string }).empty_reason ?? "").replace(/^\[[A-Z_]+\]\s*/, "").slice(0, 90)})`, mod.id);
-  else if (!skippedMsg) {
-    if (out.ok) await addLog(state.id, "info", `${mod.id}: ${row.value} → ${out.candidates.length} مرشّح، ${kept} مقبول، ${fresh} جديد`, mod.id);
-    else await addLog(state.id, cls?.kind === "policy" ? "info" : "warn", `${mod.id}: ${row.value} ✗ [${cls!.code}] ${cls!.human} — ${cls!.decision}${retries ? ` (بعد ${retries} إعادة)` : ""}`, mod.id);
+  const details = dataRecord(out.data);
+  if (outcome === "empty") {
+    await addLog(state.id, "info", `${mod.id}: ${row.value} → ∅ لا نتائج (${String(details.empty_reason ?? "").replace(/^\[[A-Z_]+\]\s*/, "").slice(0, 90)})`, mod.id);
+  } else if (outcome === "unavailable") {
+    await addLog(state.id, "info", `${mod.id}: ${row.value} → ⊘ غير متاحة الآن (${String(details.skipped ?? details.unavailable_reason ?? details.note ?? "مصدر/أداة غير متوفرة").slice(0, 110)})`, mod.id);
+  } else if (outcome === "blocked") {
+    await addLog(state.id, "info", `${mod.id}: ${row.value} → ⛔ محجوبة/مقيّدة${cls ? ` [${cls.code}] ${cls.human}` : ""}`, mod.id);
+  } else if (out.ok) {
+    await addLog(state.id, "info", `${mod.id}: ${row.value} → ${out.candidates.length} مرشّح، ${kept} مقبول، ${fresh} جديد`, mod.id);
+  } else {
+    await addLog(state.id, "warn", `${mod.id}: ${row.value} ✗ [${cls!.code}] ${cls!.human} — ${cls!.decision}${retries ? ` (بعد ${retries} إعادة)` : ""}`, mod.id);
   }
   return fresh;
 }
@@ -1216,15 +1261,17 @@ async function worker(state: RunState, keys: Record<string, string>) {
       const doneMods = new Set(prior.filter((p) => !(trustedNow && p.skipped && /غير مؤكّد/.test(p.skipped)) && !p.is_partial).map((p) => p.module));
       // P-25: كيان متخصص (فوق حد العمق) → وحداته المتخصصة فقط، بلا توسّع عام
       const base = ent.data?.specialize === true ? (ent.type === "account" ? all : all.filter((m) => isSpecialistBurst(m, ent.type))) : all;
-      // إصلاح v3: لا تُقتل الوحدة بسبب «لا نتائج / الحساب غير موجود» على أول 4 كيانات — تُوقَف مؤقتاً فقط عند حجب policy متكرر (≥4)
+      // لا نقتل الوحدة بنتيجة فارغة، لكن لا نكرر مصدراً محجوباً/غير متاح على كل كيان في الدفعة نفسها.
       const chronicOff = (m: ModuleDef) => {
         const f = state.feedback?.get(m.id);
         if (!f) return false;
-        return (f.policy ?? 0) >= 4;
+        if ((f.policy ?? 0) >= 2) return true;
+        if (m.id === "external_tools" && (f.unavailable ?? 0) >= 1) return true;
+        return isExpensiveRemoteModule(m.id) && (f.unavailable ?? 0) >= 2;
       };
       const usable = base.filter((m) => !doneMods.has(m.id) && !chronicOff(m));
       const cut = base.filter((m) => !doneMods.has(m.id) && chronicOff(m));
-      if (cut.length) await addLog(state.id, "info", `⛔ تخطّي وحدات محجوبة مؤقتاً: ${cut.map((m) => m.id).join("، ")}`);
+      if (cut.length) await addLog(state.id, "info", `⛔ تأجيل وحدات محجوبة/غير متاحة في هذه الدفعة: ${cut.map((m) => m.id).join("، ")}`);
       // ترتيب ذكي: CLI والوحدات غير المُشغَّلة أولاً، تقليل التكرار بين العائلات، تعلم من نتائج الجلسة
       const mods = rankModules(ent.type, usable, ent, state.feedback);
       if (trustedNow && prior.some((p) => p.skipped && /غير مؤكّد/.test(p.skipped))) {
@@ -1237,34 +1284,34 @@ async function worker(state: RunState, keys: Record<string, string>) {
       // P-02: المستوى المُعلن نفسه يُمرَّر ويُسجَّل في كل سطر بداية وحدة
       const f = state.opts.scope.focus;
       await addLog(state.id, "info", `▶ [عمق ${ent.depth}/${state.opts.maxDepth}] [تركيز ${f}≥${state.opts.scope.minRelevance}] ${ent.type}: ${ent.value} → ${mods.map((m) => m.id).join("، ")}`);
-      // ترقية v3: حوض تزامن انزلاقي (pool) بدل حاجز الموجات — يلغي انتظار 3 خانات فارغة خلف وحدة واحدة بطيئة
-      const HEAVY_RE = /x_archive|archive_deep|archive_harvest|tiktok_deep|wmn_enum|web_search|subdomain_passive|domain_intel/;
+      // الوحدات الثقيلة تشترك في مصادر بطيئة (X/Wayback/محركات بحث)؛ ترتيبها وحده لا يمنع تشغيل أربعٍ منها معاً.
+      // ننفذ الخفيفة بحوض صغير، ثم الثقيلة واحدةً واحدةً كي يبقى بديل/استكمال منخفض الكلفة متاحاً.
       const res: PromiseSettledResult<number>[] = [];
       const cliMods = mods.filter((m) => /external_tools/.test(m.id));
-      const restMods = mods.filter((m) => !/external_tools/.test(m.id)).sort((a, b) => Number(HEAVY_RE.test(a.id)) - Number(HEAVY_RE.test(b.id)));
-      const cliDone = (async () => {
-        const out: PromiseSettledResult<number>[] = [];
-        for (const m of cliMods) {
-          try {
-            out.push({ status: "fulfilled", value: await runModuleOnEntity(state, m, ent, keys, false) });
-          } catch (e) {
-            out.push({ status: "rejected", reason: e });
-          }
-        }
-        return out;
-      })();
-      await pool(restMods, 4, async (m) => {
+      const lightMods = mods.filter((m) => !/external_tools/.test(m.id) && !isHeavyModule(m.id));
+      const heavyMods = mods.filter((m) => !/external_tools/.test(m.id) && isHeavyModule(m.id));
+      const runPlanned = async (m: ModuleDef) => {
         try {
           res.push({ status: "fulfilled", value: await runModuleOnEntity(state, m, ent, keys, false) });
         } catch (e) {
           res.push({ status: "rejected", reason: e });
         }
-      });
-      res.push(...(await cliDone));
+      };
+      // نتحقق من جسر CLI مرة واحدة مبكراً؛ إن كان غير متاح سيمنع feedback تشغيله على باقي الكيانات.
+      for (const m of cliMods) await runPlanned(m);
+      await pool(lightMods, 4, runPlanned);
+      for (const m of heavyMods) {
+        if (state.stopped || state.cutoff) break;
+        if (overBudget(state)) {
+          state.yielded = true;
+          break;
+        }
+        await runPlanned(m);
+      }
       const failed = res.filter((r) => r.status === "rejected").length;
       // وحدة حصاد تدريجي لم تكتمل (ما زالت هناك لقطات غير مقروءة) → يبقى الكيان في الطابور لجولة قراءة تالية
       const stillPartial = (await db.execute(sql`SELECT 1 FROM results WHERE entity_id = ${ent.id} AND ok = 1 AND data->>'partial' = 'true' AND COALESCE((data->>'round')::int, 1) < ${PARTIAL_MAX_ROUNDS} LIMIT 1`)).rows.length > 0;
-      await db.update(entities).set({ status: state.stopped || state.cutoff || stillPartial ? "pending" : failed === mods.length ? "error" : "done" }).where(eq(entities.id, ent.id));
+      await db.update(entities).set({ status: state.stopped || state.cutoff || state.yielded || stillPartial ? "pending" : failed === mods.length ? "error" : "done" }).where(eq(entities.id, ent.id));
     } catch (e) {
       await db.update(entities).set({ status: state.cutoff ? "pending" : "error" }).where(eq(entities.id, ent.id));
       const c = classifyError(e instanceof Error ? e.message : String(e));

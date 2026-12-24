@@ -2,6 +2,7 @@
 // P-11: صحة الوحدات · P-27: مؤشرات القيادة · P-03: التقدّم وETA
 
 import { DEFAULT_VERIFIED_THRESHOLD, isVerifiedEntity } from "./types";
+import type { ModuleOutcome } from "./engine/types";
 
 export interface CountableEntity {
   id: number;
@@ -96,24 +97,61 @@ export interface ResultLite {
   retries?: number;
   entityId: number;
   error?: string | null;
+  /** محفوظ في JSON النتيجة؛ وجوده يمنع اعتبار skip/empty نجاحاً منتجاً. */
+  outcome?: ModuleOutcome | string | null;
+  data?: unknown;
 }
+
+export type ModuleHealthStatus = "productive" | "empty" | "blocked" | "unavailable" | "failed" | "degraded" | "idle";
 
 export interface ModuleHealth {
   module: string;
   runs: number;
+  /** اكتمال النقل التقني (يبقى للمواءمة التاريخية، وليس مقياس إنتاج الدليل). */
   ok: number;
   errors: number;
+  /** التشغيلات التي أنتجت دليلاً/تحليلاً صالحاً. */
+  productive: number;
+  empty: number;
+  blocked: number;
+  unavailable: number;
+  failed: number;
   transient: number;
   final: number;
   policy: number;
   retries: number;
   avgMs: number;
   maxMs: number;
+  /** نسبة التشغيلات المنتجة، لا مجرد HTTP/ok. */
   successRate: number;
   lastAt: string | null;
   /** sparkline: آخر 20 زمن تشغيل بالمللي ثانية */
   spark: number[];
-  status: "healthy" | "degraded" | "failing" | "idle";
+  status: ModuleHealthStatus;
+}
+
+const OUTCOMES = new Set<ModuleOutcome>(["productive", "empty", "blocked", "unavailable", "failed"]);
+
+/** يقرأ الحالة الجديدة، ويحوّل السجلات التاريخية بحذر كي لا تصبح «فارغة/متخطاة» نجاحاً منتجاً. */
+export function resultOutcome(r: ResultLite): ModuleOutcome {
+  if (typeof r.outcome === "string" && OUTCOMES.has(r.outcome as ModuleOutcome)) return r.outcome as ModuleOutcome;
+  const d = r.data && typeof r.data === "object" && !Array.isArray(r.data) ? (r.data as Record<string, unknown>) : {};
+  if (typeof d.outcome === "string" && OUTCOMES.has(d.outcome as ModuleOutcome)) return d.outcome as ModuleOutcome;
+  if (!r.ok) return r.errorKind === "policy" ? "blocked" : "failed";
+  if (d.unavailable === true || typeof d.skipped === "string") return "unavailable";
+  if (d.blocked === true) return "blocked";
+  if (d.empty === true) return "empty";
+  return "productive";
+}
+
+function healthStatus(c: Pick<ModuleHealth, "runs" | "productive" | "empty" | "blocked" | "unavailable" | "failed">): ModuleHealthStatus {
+  if (!c.runs) return "idle";
+  const nonProductive = c.empty + c.blocked + c.unavailable + c.failed;
+  if (c.productive) return nonProductive > c.productive ? "degraded" : "productive";
+  if (c.failed >= Math.max(c.blocked, c.unavailable, c.empty)) return "failed";
+  if (c.blocked >= Math.max(c.unavailable, c.empty)) return "blocked";
+  if (c.unavailable >= c.empty) return "unavailable";
+  return "empty";
 }
 
 export function computeModuleHealth(res: ResultLite[]): ModuleHealth[] {
@@ -125,12 +163,20 @@ export function computeModuleHealth(res: ResultLite[]): ModuleHealth[] {
   const out: ModuleHealth[] = [];
   for (const [module, rows] of m) {
     rows.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+    const outcomes = rows.map(resultOutcome);
+    const count = (o: ModuleOutcome) => outcomes.filter((x) => x === o).length;
+    const productive = count("productive");
+    const empty = count("empty");
+    const blocked = count("blocked");
+    const unavailable = count("unavailable");
+    const failed = count("failed");
     const ok = rows.filter((r) => r.ok).length;
     const errors = rows.length - ok;
-    const sr = rows.length ? Math.round((ok / rows.length) * 100) : 0;
+    const sr = rows.length ? Math.round((productive / rows.length) * 100) : 0;
+    const base = { runs: rows.length, productive, empty, blocked, unavailable, failed };
     out.push({
       module,
-      runs: rows.length,
+      ...base,
       ok,
       errors,
       transient: rows.filter((r) => !r.ok && r.errorKind === "transient").length,
@@ -142,7 +188,7 @@ export function computeModuleHealth(res: ResultLite[]): ModuleHealth[] {
       successRate: sr,
       lastAt: rows.length ? new Date(rows[rows.length - 1].createdAt).toISOString() : null,
       spark: rows.slice(-20).map((r) => r.durationMs),
-      status: !rows.length ? "idle" : sr >= 80 ? "healthy" : sr >= 40 ? "degraded" : "failing",
+      status: healthStatus(base),
     });
   }
   return out.sort((a, b) => b.runs - a.runs);
@@ -173,10 +219,10 @@ export function computeKpis(
   const medium = live.filter((e) => e.confidence >= 50 && e.confidence < 70).length;
   const low = live.length - high - medium;
   const hr = live.length ? high / live.length : 0;
-  const okRuns = res.filter((r) => r.ok).length;
+  const productiveRuns = res.filter((r) => resultOutcome(r) === "productive").length;
   return {
     totalMs: end - start,
-    moduleSuccessRate: res.length ? Math.round((okRuns / res.length) * 100) : 0,
+    moduleSuccessRate: res.length ? Math.round((productiveRuns / res.length) * 100) : 0,
     topSources: Array.from(src.entries())
       .sort((a, b) => b[1] - a[1])
       .slice(0, 3)
